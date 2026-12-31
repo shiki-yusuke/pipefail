@@ -1,8 +1,7 @@
 import {
-  chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync,
-  writeFileSync,
+  chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 
 export type Scope = "global" | "project" | "local";
 export type Mode = "guard" | "warn";
@@ -66,6 +65,28 @@ function readSettings(path: string): Json {
 }
 
 /**
+ * A project's `.claude` directory and settings file come with the repository, so they can be links
+ * that somebody else made. Such a link must not lead out of the project.
+ */
+function checkContained(scope: Scope, path: string, ctx: HookContext): void {
+  if (scope === "global") return;
+  const root = realpathSync(ctx.cwd);
+  for (const entry of [dirname(path), path]) {
+    if (!existsSync(entry)) continue;
+    const inside = relative(root, realpathSync(entry));
+    if (inside.startsWith("..") || isAbsolute(inside)) {
+      throw new Refusal(`${entry} is a link that leads out of this project. Nothing was changed.`);
+    }
+  }
+}
+
+/** Write a new file. Whatever has the name now is removed first: a link is unlinked, never written through. */
+function writeFresh(path: string, content: string | Uint8Array, mode: number): void {
+  rmSync(path, { force: true });
+  writeFileSync(path, content, { flag: "wx", mode });
+}
+
+/**
  * Replace the settings file in one step, so that nobody reads half of it. With `backup`,
  * the content it replaces is kept next to it, and the path of that copy is returned.
  */
@@ -74,13 +95,14 @@ function writeSettings(path: string, settings: Json, backup: boolean): string | 
   mkdirSync(dirname(path), { recursive: true });
   const exists = existsSync(path);
   if (exists && readFileSync(path, "utf8") === text) return undefined;
+  const mode = exists ? statSync(path).mode & 0o777 : 0o666;
   const copy = exists && backup ? `${path}.pipefail-backup` : undefined;
-  if (copy) copyFileSync(path, copy);
+  if (copy) writeFresh(copy, readFileSync(path), mode);
   const file = exists ? realpathSync(path) : path; // a symbolic link stays one
   const temporary = `${file}.pipefail-${process.pid}.tmp`;
   try {
-    writeFileSync(temporary, text);
-    if (exists) chmodSync(temporary, statSync(file).mode & 0o777);
+    writeFresh(temporary, text, mode);
+    if (exists) chmodSync(temporary, mode);
     renameSync(temporary, file);
   } catch (error) {
     rmSync(temporary, { force: true });
@@ -175,6 +197,7 @@ const scopeFlag = (scope: Scope): string => (scope === "global" ? "" : ` --${sco
 export function installHook(scope: Scope, mode: Mode, ctx: HookContext): Outcome {
   const { settings: path, vendored } = hookPaths(scope, ctx);
   return guarded(() => {
+    checkContained(scope, path, ctx);
     const settings = readSettings(path);
     checkVendored(vendored);
     if (!existsSync(join(ctx.distDir, "cli.js"))) throw new Refusal(`${ctx.distDir} has no cli.js. Run the build first.`);
@@ -213,6 +236,7 @@ export function printHook(scope: Scope, mode: Mode, ctx: HookContext): Outcome {
 export function uninstallHook(scope: Scope, ctx: HookContext): Outcome {
   const { settings: path, vendored } = hookPaths(scope, ctx);
   return guarded(() => {
+    checkContained(scope, path, ctx);
     const settings = readSettings(path);
     checkVendored(vendored);
     const lines: string[] = [];

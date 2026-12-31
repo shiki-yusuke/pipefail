@@ -265,6 +265,64 @@ describe("install", () => {
     expect(readdirSync(join(base, "dotfiles"))).toEqual(["settings.json"]);
   });
 
+  test.skipIf(process.platform === "win32")("never writes through a link left where the backup or the temporary file goes", async () => {
+    const { base, home, hook } = setup();
+    const path = join(home, ".claude/settings.json");
+    write(path, '{"model":"opus"}');
+    const victim = write(join(base, "victim.txt"), "keep");
+    symlinkSync(victim, `${path}.pipefail-backup`);
+    symlinkSync(victim, `${path}.pipefail-${process.pid}.tmp`);
+    expect((await hook("install")).code).toBe(0);
+    expect(readFileSync(victim, "utf8")).toBe("keep");
+    expect(lstatSync(`${path}.pipefail-backup`).isSymbolicLink()).toBe(false);
+    expect(readFileSync(`${path}.pipefail-backup`, "utf8")).toBe('{"model":"opus"}');
+    expect(read(path).hooks.PreToolUse).toHaveLength(1);
+    expect(readdirSync(join(home, ".claude")).sort()).toEqual(["pipefail", "settings.json", "settings.json.pipefail-backup"]);
+  });
+
+  test.skipIf(process.platform === "win32")("the backup keeps the mode of the settings file", async () => {
+    const { home, hook } = setup();
+    const path = write(join(home, ".claude/settings.json"), '{"env":{"TOKEN":"x"}}');
+    chmodSync(path, 0o600);
+    await hook("install");
+    expect(statSync(`${path}.pipefail-backup`).mode & 0o777).toBe(0o600);
+  });
+
+  test.skipIf(process.platform === "win32").each([
+    ["settings.json", "--project"],
+    ["settings.local.json", "--local"],
+  ])("refuses a project's %s that is a link out of the project", async (name, flag) => {
+    const { base, cwd, hook } = setup();
+    const outside = write(join(base, "elsewhere/settings.json"), '{"model":"opus"}');
+    mkdirSync(join(cwd, ".claude"));
+    symlinkSync(outside, join(cwd, ".claude", name));
+    for (const action of ["install", "uninstall"]) {
+      const { code, out, err } = await hook(action, flag);
+      expect(code).toBe(1);
+      expect(out + err).toContain("is a link that leads out of this project");
+    }
+    expect(readFileSync(outside, "utf8")).toBe('{"model":"opus"}');
+    expect(readdirSync(join(cwd, ".claude"))).toEqual([name]);
+    expect(readdirSync(join(base, "elsewhere"))).toEqual(["settings.json"]);
+  });
+
+  test.skipIf(process.platform === "win32")("refuses a project whose .claude is a link out of the project", async () => {
+    const { base, cwd, hook } = setup();
+    mkdirSync(join(base, "elsewhere"));
+    symlinkSync(join(base, "elsewhere"), join(cwd, ".claude"));
+    expect((await hook("install", "--project")).code).toBe(1);
+    expect(readdirSync(join(base, "elsewhere"))).toEqual([]);
+  });
+
+  test.skipIf(process.platform === "win32")("a link inside the project is still followed", async () => {
+    const { cwd, hook } = setup();
+    const real = write(join(cwd, "config/claude-settings.json"), "{}");
+    mkdirSync(join(cwd, ".claude"));
+    symlinkSync(real, join(cwd, ".claude/settings.json"));
+    expect((await hook("install", "--project")).code).toBe(0);
+    expect(read(real).hooks.PreToolUse).toHaveLength(1);
+  });
+
   test("uninstall leaves no empty objects behind", async () => {
     const { home, hook } = setup();
     await hook("install");
