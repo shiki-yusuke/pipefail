@@ -1,0 +1,46 @@
+{
+  "name": "pipefail",
+  "version": "0.1.0",
+  "description": "Find out how often your coding agent lost the exit code of a test, lint, typecheck or build run, and stop it.",
+  "keywords": [
+    "claude-code",
+    "coding-agent",
+    "exit-code",
+    "pipefail",
+    "hooks",
+    "cli"
+  ],
+  "license": "MIT",
+  "author": "shiki-yusuke",
+  "homepage": "https://github.com/shiki-yusuke/pipefail#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shiki-yusuke/pipefail.git"
+  },
+  "bugs": {
+    "url": "https://github.com/shiki-yusuke/pipefail/issues"
+  },
+  "type": "module",
+  "bin": {
+    "pipefail": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "fixtures/demo"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
