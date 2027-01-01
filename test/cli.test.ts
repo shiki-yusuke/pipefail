@@ -204,7 +204,6 @@ describe("check", () => {
   test.each([
     'tsc --noEmit 2>&1 | grep -c "error TS"',
     "npm test | head -5",
-    "npm test | tail; echo $?",
   ])("its own suggestion passes: %s", async (command) => {
     const { out } = await cli(["check", command]);
     const fix = out.split("Run this instead:\n")[1]!.trimEnd();

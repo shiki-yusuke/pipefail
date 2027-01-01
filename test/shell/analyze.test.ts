@@ -284,7 +284,6 @@ describe("suggestFix", () => {
     "npm test | tee log",
     "npm test | sed 's/a/q/'",
     "cd a && npm test | tail",
-    "npm test | tail; echo $?",
   ])("adds pipefail: %s", (c) => {
     expect(fix(c)).toBe(`set -o pipefail; ${c}`);
     expect(analyzeCommand(fix(c)!).some(isLost)).toBe(false);
@@ -298,8 +297,6 @@ describe("suggestFix", () => {
     ["npm test | grep -E 'FAIL|passed'", log('npm test > "$L" 2>&1', "grep -E 'FAIL|passed' < \"$L\"")],
     ["npm test | head -5", log('npm test > "$L" 2>&1', 'head -5 < "$L"')],
     ["npm test | awk 'NR==1{print; exit}'", log('npm test > "$L" 2>&1', "awk 'NR==1{print; exit}' < \"$L\"")],
-    ["npm test | { head -5; }", log('npm test > "$L" 2>&1', '{ head -5; } < "$L"')],
-    ["npm test |& (head -5; cat)", log('npm test > "$L" 2>&1', '(head -5; cat) < "$L"')],
     ["npm test | less", log('npm test > "$L" 2>&1', 'less < "$L"')],
     ["npm test | more", log('npm test > "$L" 2>&1', 'more < "$L"')],
     ["npm test | grep -q FAIL", log('npm test > "$L" 2>&1', 'grep -q FAIL < "$L"')],
@@ -307,12 +304,8 @@ describe("suggestFix", () => {
     ["npm test | tail | grep x", log('npm test > "$L" 2>&1', 'tail < "$L" | grep x')],
     ["npm test | sed 5q", log('npm test > "$L" 2>&1', 'sed 5q < "$L"')],
     ["npm test | sed '/x/q'", log('npm test > "$L" 2>&1', "sed '/x/q' < \"$L\"")],
-    ["npm test | tee >(head -3)", log('npm test > "$L" 2>&1', 'tee >(head -3) < "$L"')],
-    ["npm test | acme-filter", log('npm test > "$L" 2>&1', 'acme-filter < "$L"')],
     ["npm test 2>/dev/null | head", log('npm test 2>/dev/null > "$L"', 'head < "$L"')],
     ["cd a && npm test 2>&1 | grep x && ls", 'L=$(mktemp); cd a && npm test > "$L" 2>&1; rc=$?; grep x < "$L"; (exit $rc) && ls'],
-    ["(cd a && npm test) 2>&1 | head", log('(cd a && npm test) > "$L" 2>&1', 'head < "$L"')],
-    ["(cd a && npm test | head)", 'L=$(mktemp); (cd a && npm test > "$L" 2>&1; rc=$?; head < "$L"; (exit $rc))'],
     ["npm test \\\n  2>&1 | \\\n  head # top", 'L=$(mktemp); npm test > "$L" 2>&1; rc=$?; head < "$L"; (exit $rc) # top'],
     [
       "tsc | grep a && npm test | grep b",
@@ -325,6 +318,13 @@ describe("suggestFix", () => {
     expect(analyzeCommand(expected).map((r) => r.mask)).toEqual(analyzeCommand(c).map(() => null));
   });
   test.each([
+    "npm test | tail; echo $?",
+    "npm test | { head -5; }",
+    "npm test |& (head -5; cat)",
+    "npm test | tee >(head -3)",
+    "npm test | acme-filter",
+    "(cd a && npm test) 2>&1 | head",
+    "(cd a && npm test | head)",
     "npm test | tail -f",
     "npm test 2>&1 >/dev/null | grep x",
     "npm test | head; git status",

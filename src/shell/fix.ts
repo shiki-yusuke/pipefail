@@ -1,11 +1,66 @@
 import { type CheckRun, analyzeCommand, isLost, traceRuns } from "./analyze.js";
+import { classifySegment } from "./classify.js";
 import { stripHeredocs } from "./heredoc.js";
 import { skipOpaque } from "./scanner.js";
-import { joinLines } from "./split.js";
+import { joinLines, splitCommand } from "./split.js";
 import type { Command, Pipeline } from "./tree.js";
 import { baseName, isAssignment, shellWords } from "./words.js";
 
 const PLAIN_FILTERS = new Set(["cat", "sort", "uniq", "wc", "cut", "tr", "nl", "column", "fold"]);
+const FILTERS = new Set([
+  ...PLAIN_FILTERS, "tail", "tee", "sed", "head", "grep", "egrep", "fgrep", "rg", "awk", "less", "more",
+]);
+const PROGRAMS = new Set([
+  "npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "node", "tsx", "deno", "vitest", "jest", "mocha",
+  "playwright", "tsc", "vue-tsc", "eslint", "oxlint", "biome", "prettier", "turbo", "nx", "python", "python3",
+  "pytest", "tox", "uv", "uvx", "poetry", "pip", "mypy", "pyright", "flake8", "ruff", "go", "golangci-lint",
+  "cargo", "make", "just", "dotnet", "mvn", "gradle", "bundle", "rspec", "rubocop", "shellcheck",
+  "env", "timeout", "gtimeout", "git", "ls", "cat", "cp", "mv", "rm", "mkdir", "touch", "ps", "date", "sleep", "grep",
+]);
+
+// Only words that a shell leaves as they are. A variable, a brace or a glob can turn into the name of
+// a check, and the splitter does not read `\;#` or `[[ # ...` the way a shell does.
+// Each word part has a distinct opening character, so there is one way to match a long word.
+const WORD = String.raw`(?:[A-Za-z0-9_./:@%+=,-]|'[^']*'|"(?:[^"\\$\x60]|\\[^\n])*")+`;
+const REDIRECT = String.raw`(?:[0-9]?>&[0-9]|(?:[0-9]?(?:>>?|<)|&>>?)[ \t]*${WORD})`;
+const TOKEN = `(?:${REDIRECT}|${WORD})`;
+const SIMPLE_SEGMENT = new RegExp(String.raw`^${TOKEN}(?:[ \t]+${TOKEN})*$`);
+
+/** Read raw words until the first one that is not an assignment. */
+function simpleName(text: string): string {
+  const words = new RegExp(String.raw`(${WORD})(?:[ \t]+|$)`, "y");
+  for (let match = words.exec(text); match !== null; match = words.exec(text)) {
+    const word = match[1]!;
+    if (!isAssignment(word)) return word;
+  }
+  return "";
+}
+
+/**
+ * Checks start pipelines in the final && chain. The programs in those checks and
+ * the filters run as external processes, so they cannot exit the shell or change rc.
+ * A failed check stops the chain and its status becomes the command's exit status.
+ */
+function isSimple(command: string): boolean {
+  if (/[^\S \t\n]/.test(command)) return false;
+  // Joined first, as a shell does: a `|` at the end of a continued line and one on the next are `||`.
+  const segments = splitCommand(joinLines(command));
+  if (segments.length === 0) return false;
+  const last = segments.length - 1;
+  const finalChain = segments.findLastIndex(({ next }, i) => i < last && (next === ";" || next === "\n")) + 1;
+  return segments.every(({ text, next }, i) => {
+    if (next !== ";" && next !== "\n" && (i === last ? next !== "" : next !== "|" && next !== "&&")) return false;
+    if (!SIMPLE_SEGMENT.test(text)) return false;
+    const name = simpleName(text);
+    if (!/^[A-Za-z0-9_.\/@+-]+$/.test(name)) return false;
+    if (segments[i - 1]?.next === "|") {
+      if (!FILTERS.has(baseName(name))) return false;
+    } else if (!name.includes("/") && !PROGRAMS.has(name) && !["cd", "echo", "pwd"].includes(name)) {
+      return false;
+    }
+    return i >= finalChain || classifySegment(text) === undefined;
+  });
+}
 
 /** The name and arguments of a simple command, without leading assignments. */
 function nameAndArgs(text: string): { name: string; args: string[] } {
@@ -117,13 +172,18 @@ function withLog(original: string): string | undefined {
 }
 
 /**
- * A command that shows the same output and keeps the exit code of the check.
- * Undefined when only words can help, including when another construct would still hide a status.
+ * A rewrite for a simple command that shows the same output and keeps the check's exit code.
+ * Undefined for other forms or when the rewritten command would still hide a status.
  */
 export function suggestFix(command: string, runs: CheckRun[]): string | undefined {
   if (!runs.some((r) => isLost(r) && r.mask!.type === "pipe")) return undefined;
-  const fixed = withPipefail(command) ?? withLog(command);
-  if (fixed === undefined) return undefined;
-  const rewritten = analyzeCommand(fixed);
-  return rewritten.length === 0 || rewritten.some(isLost) ? undefined : fixed;
+  try {
+    if (!isSimple(command)) return undefined;
+    const fixed = withPipefail(command) ?? withLog(command);
+    if (fixed === undefined) return undefined;
+    const rewritten = analyzeCommand(fixed);
+    return rewritten.length === 0 || rewritten.some(isLost) ? undefined : fixed;
+  } catch {
+    return undefined; // nested too deep to scan: the guard still has to block the command
+  }
 }
