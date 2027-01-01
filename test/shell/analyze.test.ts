@@ -174,7 +174,7 @@ const table: Record<string, Array<[string, string[]]>> = {
     ["npm test; echo '$?'", ["npm test=sequence:echo"]],
     ["npm test; if true; then echo x; fi", ["npm test=sequence:if"]],
     ["npm test; exit 0", ["npm test=sequence:exit"]],
-    ["(set -e); npm test; echo x", ["npm test=sequence:echo"]],
+    ["(set -e); npm test; echo x", []],
   ],
   "sequence, where $? belongs to another command": [
     [
@@ -215,12 +215,12 @@ const table: Record<string, Array<[string, string[]]>> = {
     ["npm test; rc=$?; ls; (exit $rc)", ["npm test=seen"]],
   ],
   "a set that does not reach the check": [
-    ["(set -o pipefail); npm test | tail", ["npm test=pipe:tail"]],
-    ["(set -o pipefail; ls); npm test | tail", ["npm test=pipe:tail"]],
+    ["(set -o pipefail); npm test | tail", []],
+    ["(set -o pipefail; ls); npm test | tail", []],
     ["false && set -o pipefail; npm test | tail", ["npm test=pipe:tail"]],
     ["true || setopt pipefail; npm test | tail", ["npm test=pipe:tail"]],
-    ["(set -o pipefail; npm test | tail)", ["npm test=seen"]],
-    ["{ set -o pipefail; }; npm test | tail", ["npm test=seen"]],
+    ["(set -o pipefail; npm test | tail)", []],
+    ["{ set -o pipefail; }; npm test | tail", []],
     ["cd app && set -o pipefail && npm test | tail", ["npm test=seen"]],
     ["cd app && set -o pipefail && (npm test | tail)", ["npm test=seen"]],
     ["cd app && set -o pipefail && ls && npm test | tail && echo done", ["npm test=seen"]],
@@ -337,6 +337,13 @@ describe("suggestFix", () => {
     "npm test",
   ])("offers no rewrite: %s", (c) => {
     expect(fix(c)).toBeUndefined();
+  });
+
+  test("offers no rewrite when joining lines makes options doubtful", () => {
+    const command = "[[ -n s\\\net ]]; npm test | head -1";
+    const runs = analyzeCommand(command);
+    expect(runs.map(isLost)).toEqual([true]);
+    expect(suggestFix(command, runs)).toBeUndefined();
   });
 });
 

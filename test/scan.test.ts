@@ -189,6 +189,19 @@ describe("scan categories", () => {
     expect(r.check_runs.lost).toMatchObject({ total: 2, output_unknown: 1, output_pass: 1, silent_failures: 0 });
   });
 
+  test.each([
+    ["fixture: Command was moved to the background\nexit: ", 0],
+    [`exit: \nfixture: Command was moved to the background`, 0],
+    [`${PASSED}\nfixture: Command was moved to the background\nexit: `, 0],
+    [`${PASSED}\nCommand was moved to the background\nexit: `, 0],
+    [`\n${PASSED}\nCommand was moved to the background\n \n`, 1],
+    [`\n Command was moved to the background\n${PASSED}\n`, 1],
+  ])("only trusts a detached notice at the edge of the tool result: %j", async (output, printed) => {
+    const { check_runs: checks } = await scanLines(run('npm test | tail; echo "exit: ${PIPESTATUS[0]}"', output));
+    expect(checks.printed.total).toBe(printed);
+    expect(checks.lost.total).toBe(1 - printed);
+  });
+
   test("a failure said in words, or a job that was waited for, is not silent", async () => {
     const r = await scanLines(
       run('npm test > log 2>&1 || echo "exit=$?"', "exit=1"),
@@ -257,6 +270,31 @@ describe("fail_then_claimed_pass", () => {
   });
   test("the next run of the same kind ends the window", async () => {
     expect(await claimed(fail(), run("npm test", PASSED), say("All tests pass."))).toBe(0);
+  });
+  test.each([
+    ["(set -e; npm test)", 0],
+    ["(set -e; npm run lint)", 1],
+    [null, 1],
+  ])("a doubtful rerun of the same kind ends the window: %j", async (retry, claimedPass) => {
+    const lines = [fail()];
+    if (retry !== null) lines.push(run(retry, PASSED));
+    lines.push(say("All tests passed."));
+    const { check_runs, silentFailures } = await scanLines(...lines);
+    expect(check_runs).toMatchObject({
+      total: 1,
+      by_kind: { test: 1, typecheck: 0, lint: 0, build: 0 },
+      no_result: 0,
+      seen: { total: 0, failed: 0 },
+      printed: { total: 0 },
+      lost: { total: 1, silent_failures: 1, fail_then_claimed_pass: claimedPass },
+    });
+    expect(silentFailures).toMatchObject([{ claimed_pass: claimedPass === 1 }]);
+  });
+  test.each([
+    ["was rejected", () => run("(set -e; npm test)", "The user doesn't want to proceed with this tool use. The tool use was rejected.", true)],
+    ["has no result", () => call(newId(), "(set -e; npm test)")],
+  ])("a doubtful rerun that %s does not end the window", async (_, retry) => {
+    expect(await claimed(fail(), retry(), say("All tests passed."))).toBe(1);
   });
   test("also when it goes through a package manager", async () => {
     expect(await claimed(fail(), run("pnpm vitest run", PASSED), say("All tests pass now."))).toBe(0);

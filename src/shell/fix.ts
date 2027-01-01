@@ -123,5 +123,7 @@ function withLog(original: string): string | undefined {
 export function suggestFix(command: string, runs: CheckRun[]): string | undefined {
   if (!runs.some((r) => isLost(r) && r.mask!.type === "pipe")) return undefined;
   const fixed = withPipefail(command) ?? withLog(command);
-  return fixed === undefined || analyzeCommand(fixed).some(isLost) ? undefined : fixed;
+  if (fixed === undefined) return undefined;
+  const rewritten = analyzeCommand(fixed);
+  return rewritten.length === 0 || rewritten.some(isLost) ? undefined : fixed;
 }

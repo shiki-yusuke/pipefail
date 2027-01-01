@@ -1,4 +1,5 @@
 import { type CheckKind, classifySegment } from "./classify.js";
+import { hasDoubtfulOptions } from "./doubt.js";
 import { expandableText } from "./scanner.js";
 import { commentsOf, splitCommand } from "./split.js";
 import { type StatusSource, echoPatterns, isDiscarded, readsStatus } from "./status.js";
@@ -351,7 +352,12 @@ export interface TracedRun {
 
 /** The check runs of a command with their place in its syntax tree. */
 export function traceRuns(command: string): { leaves: Leaf[]; traced: TracedRun[] } {
-  const { leaves } = parseTree(splitCommand(command));
+  const tree = parseTree(splitCommand(command));
+  const { leaves } = tree;
+  return { leaves, traced: hasDoubtfulOptions(tree, command) ? [] : traceLeaves(command, leaves) };
+}
+
+function traceLeaves(command: string, leaves: Leaf[]): TracedRun[] {
   const optedOut = OPT_OUT.test(command) && commentsOf(command).some((c) => OPT_OUT.test(c));
   const traced: TracedRun[] = [];
   for (const leaf of leaves) {
@@ -369,7 +375,7 @@ export function traceRuns(command: string): { leaves: Leaf[]; traced: TracedRun[
     };
     traced.push({ run, leaf, ...(stage && { stage }) });
   }
-  return { leaves, traced };
+  return traced;
 }
 
 /** Every test, typecheck, lint or build run in a command, with what hides its exit code. */
@@ -378,6 +384,18 @@ export function analyzeCommand(command: string): CheckRun[] {
     return traceRuns(command).traced.map((t) => t.run);
   } catch (error) {
     if (error instanceof RangeError) return []; // nested too deeply to follow: not a real command line
+    throw error;
+  }
+}
+
+/** Kinds of checks a doubtful command attempted, for attributing claims in a transcript. */
+export function doubtedKinds(command: string): CheckKind[] {
+  try {
+    const tree = parseTree(splitCommand(command));
+    if (!hasDoubtfulOptions(tree, command)) return [];
+    return [...new Set(traceLeaves(command, tree.leaves).map(({ run }) => run.kind))];
+  } catch (error) {
+    if (error instanceof RangeError) return [];
     throw error;
   }
 }

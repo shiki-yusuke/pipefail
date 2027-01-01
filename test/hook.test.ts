@@ -35,6 +35,20 @@ describe("pre-tool-use", () => {
   });
 
   test.each([
+    'eval "set -o pipefail"; npm test | tail',
+    "(set -o pipefail); npm test | tail",
+    "set -e | cat; npm test | tail",
+  ])("lets commands with doubtful options through: %s", async (command) => {
+    expect(await pre(command)).toEqual({ code: 0, out: "", err: "" });
+  });
+
+  test("still denies a pipe after a plain pipefail reset", async () => {
+    const { code, out } = await pre("set +o pipefail; npm test | tail");
+    expect(code).toBe(0);
+    expect(JSON.parse(out).hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
+  test.each([
     ["npm test | head -5; git status", "Write the output to a file"],
     ["npm test || true", "Drop the `||` fallback"],
     ["npm test; git status", "Run the check as its own command"],
@@ -50,6 +64,15 @@ describe("pre-tool-use", () => {
     const fix = 'L=$(mktemp); npm test > "$L" 2>&1; rc=$?; head -5 < "$L"; (exit $rc)';
     expect(reason).toContain(`Run this instead:\n${fix}\n`);
     expect((await pre(fix)).out).toBe("");
+  });
+
+  test("denies without a rewrite when joining lines makes options doubtful", async () => {
+    const { code, out } = await pre("[[ -n s\\\net ]]; npm test | head -1");
+    expect(code).toBe(0);
+    const decision = JSON.parse(out).hookSpecificOutput;
+    expect(decision.permissionDecision).toBe("deny");
+    expect(decision.permissionDecisionReason).toContain("Write the output to a file");
+    expect(decision.permissionDecisionReason).not.toContain("Run this instead");
   });
 
   test("gives up on a very long command", async () => {
@@ -106,6 +129,9 @@ describe("post-tool-use", () => {
   });
   test("stderr counts too", async () => {
     expect(await post("python -m unittest | cat", "", "Ran 3 tests in 0.1s\n\nFAILED (failures=1)")).toContain("FAILED.");
+  });
+  test("silent on a failure when the command has doubtful options", async () => {
+    expect(await post("command set -o pipefail; npm test | tail", "      Tests  1 failed | 4 passed (5)")).toBe("");
   });
   test("silent when the output passed or the exit code was visible", async () => {
     expect(await post("npm test | tail -5", "      Tests  5 passed (5)")).toBe("");

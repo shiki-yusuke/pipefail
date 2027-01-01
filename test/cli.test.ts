@@ -63,6 +63,17 @@ describe("scan", () => {
     expect(out).toContain("No test, lint, typecheck or build runs found in this window.");
   });
 
+  test("counts only checks whose commands can be analysed", async () => {
+    const dir = tempDir();
+    write(join(dir, "sample.jsonl"), transcript(
+      run("(set -o pipefail); npm test | tail", FAILED),
+      run("set +o pipefail; npm test | tail", FAILED),
+    ));
+    const { code, out } = await cli(["scan", "--dir", dir, "--all", "--json"]);
+    expect(code).toBe(0);
+    expect(JSON.parse(out)).toMatchObject({ shell_commands: 2, check_runs: { total: 1, lost: { total: 1 } } });
+  });
+
   test("command text appears only with --details", async () => {
     const dir = project();
     const plain = await cli(["--dir", dir]);
@@ -172,6 +183,13 @@ describe("scan", () => {
 });
 
 describe("check", () => {
+  test("reports no runs when options are doubtful", async () => {
+    expect(await cli(["check", "(set -o pipefail); npm test | tail"])).toEqual({
+      code: 0,
+      out: "No test, lint, typecheck or build run found in this command.\n",
+      err: "",
+    });
+  });
   test("lost with a rewrite", async () => {
     const { code, out } = await cli(["check", "npm test 2>&1 | tail -5"]);
     expect(code).toBe(1);
