@@ -66,9 +66,6 @@ npx pipefail
 
 This scans the Claude Code transcripts of the last 30 days on your machine. Needs Node 20 or later.
 
-Until 0.1.0 is on npm, write `npx github:shiki-yusuke/pipefail` wherever this page says
-`npx pipefail`.
-
 | Option | |
 |---|---|
 | `--days N`, `--all` | change the window (default: 30 days) |
@@ -220,6 +217,13 @@ npm test & pid=$!; wait $pid     # keeps it
   given by path. Only `cd`, `echo` and `pwd` can come before that chain, separated by `;` or a
   newline. When it blocks any other command, such as one with a loop, a group, `||`, `&`, a variable,
   `$(...)`, an unquoted glob, `sort -c` or a filter it does not know, it gives advice in words instead.
+- A suggested rewrite makes the command fail when a check fails. Other things can still differ from
+  what you meant. A filter used as a condition loses its say: for
+  `npm test | grep -q passed && echo ok`, the rewrite runs `echo ok` whenever `npm test` exits 0.
+  If a filter itself fails, as `tee` does with a path it cannot write, the command exits with the
+  filter's code, not the check's. A `cd` before `;` can still fail unnoticed, as it does in the
+  original command. A child shell given by path, such as `/bin/bash -c '...'`, is not looked into,
+  and `set -o pipefail` does not reach a check piped inside it.
 - pipefail recognises background notices with specific wording only at the start of the first or last
   non-blank line of a tool result.
 - A command that the harness ran in the background leaves no output in the transcript, or only what
@@ -262,6 +266,10 @@ node dist/cli.js demo
 ```
 
 Running the tests needs Node 22.12 or later. See [AGENTS.md](AGENTS.md) for the ground rules.
+
+## Related
+
+[evigate](https://github.com/shiki-yusuke/evigate) checks the other end of the same problem. After a session, it compares what the agent reported ("all tests pass") with what the transcript shows actually ran. pipefail keeps the exit code from being lost; evigate reads the record that exit code leaves.
 
 ## License
 

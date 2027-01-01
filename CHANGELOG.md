@@ -1,7 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 - 2027-01-02
 
+First release.
+
+- `pipefail`: scan local Claude Code transcripts and count test, typecheck, lint and build runs
+  whose exit code was seen, only printed, or lost, and runs marked `# pipefail: ok`. Reports what
+  the output said in the lost cases, and how often the agent then said the checks passed.
+- `--json`, `--details` and `--card` output.
+- `pipefail check "<command>"`: analyse a single command.
+- `pipefail hook install`: a Claude Code hook that blocks such commands (`guard`) or points out
+  their real result (`warn`).
+- `pipefail demo`: the report on bundled synthetic transcripts.
+- Hook installation keeps the previous backup if writing its replacement fails. Installation and
+  removal stop when they find a broken settings link or detect an edit made while they run.
 - Hook installation and removal refuse settings links that resolve inside the directory holding the
   vendored copy or pass through it, including links from either of the shared project and local
   settings files. Links through backup and lock paths are also refused.
@@ -16,18 +28,3 @@
 - Rewrite suggestions are limited to simple commands.
 - Rewrite suggestions pipe only recognised checks, allow only `cd`, `echo` and `pwd` before the last
   `&&` chain, and reject `sort -c`.
-
-## 0.1.0
-
-First release.
-
-- `pipefail`: scan local Claude Code transcripts and count test, typecheck, lint and build runs
-  whose exit code was seen, only printed, or lost, and runs marked `# pipefail: ok`. Reports what
-  the output said in the lost cases, and how often the agent then said the checks passed.
-- `--json`, `--details` and `--card` output.
-- `pipefail check "<command>"`: analyse a single command.
-- `pipefail hook install`: a Claude Code hook that blocks such commands (`guard`) or points out
-  their real result (`warn`).
-- `pipefail demo`: the report on bundled synthetic transcripts.
-- Hook installation keeps the previous backup if writing its replacement fails. Installation and
-  removal stop when they find a broken settings link or detect an edit made while they run.
