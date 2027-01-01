@@ -206,15 +206,20 @@ npm test & pid=$!; wait $pid     # keeps it
   pipefail does not judge intent.
 - Only a fixed list of output formats is understood. Everything else, including most build output,
   is reported as "no recognised result in the output".
-- Some things are taken on trust, by the scan and by the guard when it checks the rewrite it
-  suggests. A loop is read as one run, although a loop returns the status of its last iteration.
+- The scan and the guard take some things on trust when they judge whether a check's status is
+  visible. A loop is read as one run, although a loop returns the status of its last iteration.
   After `||`, an `exit` with an argument pipefail cannot read, such as `exit "$rc"`, and an `echo`
   with any text count as passing the failure on. A reference to `$?` right after a check counts as
   printing or handling its exit code, as in `npm test; : "$?"` and
   `npm test; if [ $? -eq 0 ]; then echo OK; fi`. An `EXIT` trap that replaces the status, an `exec`
   that never returns to the rest of the command, and a `wait` that is never reached go unnoticed.
-  In these cases a run can count as seen or printed, and the guard can suggest or let through a
-  command that still exits 0.
+  In these cases a run can count as seen or printed, and the guard can let through a command that
+  still exits 0.
+- The guard suggests a rewrite only for simple commands: known programs, or programs given by path,
+  piped through known filters, with literal arguments and joined by `;`, newlines or `&&`, where
+  every check is in the last `&&` chain. When it blocks any other command, such as one with a loop, a
+  group, `||`, `&`, a variable, `$(...)`, an unquoted glob or a filter it does not know, it gives
+  advice in words instead.
 - pipefail recognises background notices with specific wording only at the start of the first or last
   non-blank line of a tool result.
 - A command that the harness ran in the background leaves no output in the transcript, or only what
