@@ -14,6 +14,8 @@
 - Commands with shell option settings that pipefail cannot place are skipped by the analysis.
 - Rewrite suggestions require the rewritten command to contain at least one recognised check run.
 - Rewrite suggestions are limited to simple commands.
+- Rewrite suggestions pipe only recognised checks, allow only `cd`, `echo` and `pwd` before the last
+  `&&` chain, and reject `sort -c`.
 
 ## 0.1.0
 

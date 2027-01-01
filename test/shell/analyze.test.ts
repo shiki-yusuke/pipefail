@@ -311,13 +311,12 @@ describe("suggestFix", () => {
       "tsc | grep a && npm test | grep b",
       'L=$(mktemp); tsc > "$L" 2>&1; rc=$?; grep a < "$L"; (exit $rc) && npm test > "$L" 2>&1; rc=$?; grep b < "$L"; (exit $rc)',
     ],
-    // pipefail would reach the other pipeline as well
-    ["ps | grep x; npm test | tail", 'L=$(mktemp); ps | grep x; npm test > "$L" 2>&1; rc=$?; tail < "$L"; (exit $rc)'],
   ])("goes through a file: %j", (c, expected) => {
     expect(fix(c)).toBe(expected);
     expect(analyzeCommand(expected).map((r) => r.mask)).toEqual(analyzeCommand(c).map(() => null));
   });
   test.each([
+    "ps | grep x; npm test | tail",
     "npm test | tail; echo $?",
     "npm test | { head -5; }",
     "npm test |& (head -5; cat)",

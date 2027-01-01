@@ -36,10 +36,16 @@ function simpleName(text: string): string {
   return "";
 }
 
+/** `sort -c` and `sort --check` exit 1 when the input is not sorted. GNU also takes `--ch`. */
+function checksOrder(text: string): boolean {
+  const { name, args } = nameAndArgs(text);
+  return name === "sort" && args.some((a) => /^(?:-\w*[cC]|--ch)/.test(a));
+}
+
 /**
- * Checks start pipelines in the final && chain. The programs in those checks and
- * the filters run as external processes, so they cannot exit the shell or change rc.
- * A failed check stops the chain and its status becomes the command's exit status.
+ * Only the final && chain passes a failure on, so nothing that could be a check comes before it.
+ * Inside it, a pipe can hide the status of its first command, so that has to be a recognised check.
+ * Programs and filters run as external processes: they cannot exit the shell or change rc.
  */
 function isSimple(command: string): boolean {
   if (/[^\S \t\n]/.test(command)) return false;
@@ -56,12 +62,13 @@ function isSimple(command: string): boolean {
     if (!SIMPLE_SEGMENT.test(text)) return false;
     const name = simpleName(text);
     if (!/^[A-Za-z0-9_.\/@+-]+$/.test(name)) return false;
+    const builtin = ["cd", "echo", "pwd"].includes(name);
     if (segments[i - 1]?.next === "|") {
-      if (!FILTERS.has(baseName(name))) return false;
-    } else if (!name.includes("/") && !PROGRAMS.has(name) && !["cd", "echo", "pwd"].includes(name)) {
-      return false;
+      return i >= finalChain && FILTERS.has(baseName(name)) && !checksOrder(text);
     }
-    return i >= finalChain || classifySegment(text) === undefined;
+    if (i < finalChain) return builtin;
+    if (next === "|" && classifySegment(text) === undefined) return false;
+    return builtin || name.includes("/") || PROGRAMS.has(name);
   });
 }
 

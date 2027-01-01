@@ -215,11 +215,11 @@ npm test & pid=$!; wait $pid     # keeps it
   that never returns to the rest of the command, and a `wait` that is never reached go unnoticed.
   In these cases a run can count as seen or printed, and the guard can let through a command that
   still exits 0.
-- The guard suggests a rewrite only for simple commands: known programs, or programs given by path,
-  piped through known filters, with literal arguments and joined by `;`, newlines or `&&`, where
-  every check is in the last `&&` chain. When it blocks any other command, such as one with a loop, a
-  group, `||`, `&`, a variable, `$(...)`, an unquoted glob or a filter it does not know, it gives
-  advice in words instead.
+- The guard suggests a rewrite only for simple commands with literal arguments: recognised checks
+  piped through known filters, joined by `&&` with each other or with known programs and programs
+  given by path. Only `cd`, `echo` and `pwd` can come before that chain, separated by `;` or a
+  newline. When it blocks any other command, such as one with a loop, a group, `||`, `&`, a variable,
+  `$(...)`, an unquoted glob, `sort -c` or a filter it does not know, it gives advice in words instead.
 - pipefail recognises background notices with specific wording only at the start of the first or last
   non-blank line of a tool result.
 - A command that the harness ran in the background leaves no output in the transcript, or only what
