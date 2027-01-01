@@ -13,35 +13,25 @@ function unquote(raw: string): string {
   return raw;
 }
 
-interface Redirect {
-  op: string;
-  fd: string;
-  target?: string;
-}
-
-/** Read the words and redirections of a simple command without performing expansions. */
-export function readShellCommand(text: string): { words: string[]; rawWords: string[]; redirects: Redirect[] } {
+/**
+ * The words of one simple command: quotes removed, redirections dropped,
+ * unquoted parentheses returned as words of their own.
+ */
+export function shellWords(text: string): string[] {
   const words: string[] = [];
-  const rawWords: string[] = [];
-  const redirects: Redirect[] = [];
   let word = "";
-  let start = -1;
-  let redirectTo: Redirect | undefined;
-  const end = (at: number): void => {
-    if (start === -1) return;
-    if (redirectTo) redirectTo.target = word;
-    else {
-      words.push(word);
-      rawWords.push(text.slice(start, at));
-    }
+  let started = false;
+  let skipNext = false; // the next word is a redirection target
+  const end = (): void => {
+    if (started && !skipNext) words.push(word);
+    if (started) skipNext = false;
     word = "";
-    start = -1;
-    redirectTo = undefined;
+    started = false;
   };
   for (let i = 0; i < text.length; ) {
     const c = text[i]!;
     if (/\s/.test(c)) {
-      end(i);
+      end();
       i++;
       continue;
     }
@@ -52,27 +42,22 @@ export function readShellCommand(text: string): { words: string[]; rawWords: str
       continue;
     }
     if (c === "(" || c === ")") {
-      end(i);
+      end();
       words.push(c);
-      rawWords.push(c);
       i++;
       continue;
     }
     const redirect = /^(?:&>>?|<<<|<<[-~]?|<>|[<>]&|>>|>\||[<>])/.exec(text.slice(i, i + 3));
     if (redirect && text[i + 1] !== "(") {
-      let fd = "";
-      if (start !== -1 && !redirectTo && !redirect[0].startsWith("&") && /^\d+$/.test(text.slice(start, i))) {
-        fd = word;
+      if (/^\d+$/.test(word)) {
         word = "";
-        start = -1;
+        started = false;
       }
-      end(i);
-      redirectTo = { op: redirect[0], fd };
-      redirects.push(redirectTo);
+      end();
+      skipNext = true;
       i += redirect[0].length;
       continue;
     }
-    if (start === -1) start = i;
     const next = skipOpaque(text, i);
     if (next > i) {
       word += unquote(text.slice(i, next));
@@ -81,14 +66,10 @@ export function readShellCommand(text: string): { words: string[]; rawWords: str
       word += c;
       i++;
     }
+    started = true;
   }
-  end(text.length);
-  return { words, rawWords, redirects };
-}
-
-/** Command words with quotes removed and unquoted parentheses as words of their own. */
-export function shellWords(text: string): string[] {
-  return readShellCommand(text).words;
+  end();
+  return words;
 }
 
 export function baseName(word: string): string {

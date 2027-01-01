@@ -1,12 +1,6 @@
-import { spawnSync } from "node:child_process";
-import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { analyzeCommand, isLost } from "../../src/shell/analyze.js";
 import { suggestFix } from "../../src/shell/fix.js";
-import { Option, pipelineOptions } from "../../src/shell/options.js";
-import { splitCommand } from "../../src/shell/split.js";
-import { parseTree } from "../../src/shell/tree.js";
-import { tempDir, write } from "../helpers.js";
 
 /** `npm test=pipe:tail`, `tsc=seen`, `pytest=sequence:echo+printed` */
 function summary(command: string): string[] {
@@ -15,56 +9,6 @@ function summary(command: string): string[] {
     return `${r.tool}=${mask}${r.mask && r.exitPrinted ? "+printed" : ""}${r.optedOut ? "+opted-out" : ""}`;
   });
 }
-
-const pipefailInBash: Array<[string, string[]]> = [
-  ["set -o pipefail; set +oe pipefail; npm test | tail", ["npm test=pipe:tail"]],
-  ["set -ox pipefail; npm test | tail", ["npm test=seen"]],
-  ["set -eo pipefail; npm test | tail", ["npm test=seen"]],
-  ["set -oe pipefail; npm test | tail", ["npm test=seen"]],
-  ["set -o errexit -o pipefail; npm test | tail", ["npm test=seen"]],
-  ["set -o pipefail -o errexit; npm test | tail", ["npm test=seen"]],
-  ["set -oo pipefail errexit; npm test | tail", ["npm test=seen"]],
-  ["set -o pipefail; set +oo errexit pipefail; npm test | tail", ["npm test=pipe:tail"]],
-  ["set -o pipefail; set + +o pipefail; npm test | tail", ["npm test=pipe:tail"]],
-  ["set -o pipefail; set +o errexit; npm test | tail", ["npm test=seen"]],
-  ["set -o pipefail; set -o; npm test | tail", ["npm test=seen"]],
-  ["set -o pipefail; off() { set +o pipefail; }; cd . && off; npm test | tail", ["npm test=pipe:tail"]],
-  ["on() { set -o pipefail; }; on; npm test | tail", ["npm test=seen"]],
-  ["on() { set -o pipefail; }; npm test | tail", ["npm test=pipe:tail"]],
-  ["if set -o pipefail; then npm test | tail; fi", ["npm test=seen"]],
-  ["if false; then :; elif set -o pipefail; then npm test | tail; fi", ["npm test=seen"]],
-  ["set -o pipefail 2>/dev/null && npm test | tail", ["npm test=seen"]],
-  ["set -o pipefail; if true; then (set +o pipefail); fi; npm test | tail", ["npm test=seen"]],
-  ["set -o pipefail; if true; then set +o pipefail; fi; npm test | tail", ["npm test=pipe:tail"]],
-  ["set -o pipefail; $(npm test >/dev/null) | cat", ["npm test=seen"]],
-  ["shopt -so pipefail; npm test | tail", ["npm test=seen"]],
-  ["set -o pipefail; shopt -u -o pipefail; npm test | tail", ["npm test=pipe:tail"]],
-  ["set -o pipefail; shopt -s nullglob; npm test | tail", ["npm test=seen"]],
-  ["on() { return 0; set -o pipefail; }; on; npm test | tail", ["npm test=pipe:tail"]],
-  ["set -o pipefail; if cd .; then f() { set +o pipefail; }; fi; f; npm test | tail", ["npm test=pipe:tail"]],
-];
-
-// Undefined Bash statuses are zsh-only forms. The fourth entry runs the same command with CI set.
-const optionStateCases: Array<[command: string, expected: string[], bashStatus?: number, ciStatus?: number]> = [
-  ["source venv/bin/activate && pytest | tail -5", ["pytest=pipe:tail"], 0],
-  ['eval "$(ssh-agent)"; npm test | tail', ["npm test=pipe:tail"], 0],
-  ["set -o pipefail; trap 'echo done' EXIT; npm test | tail", ["npm test=seen"], 7],
-  ["set -o pipefail; shopt -q nullglob; npm test | tail", ["npm test=seen"], 7],
-  ["prepare() { cd . || return 1; set -o pipefail; }; prepare && npm test | tail", ["npm test=seen"], 7],
-  ['if [ -n "$CI" ]; then set -o pipefail; fi; npm test | tail', ["npm test=pipe:tail"], 0, 7],
-  ['if [ -n "$CI" ]; then set -o pipefail; else eval "set -o pipefail"; fi; npm test | tail', ["npm test=seen"], 7, 7],
-  ['if [ -n "$CI" ]; then set +o pipefail; else eval "set -o pipefail"; fi; npm test | tail', ["npm test=pipe:tail"], 7, 0],
-  ['if [ -n "$CI" ]; then set -e; fi; npm test; echo done', ["npm test=sequence:echo"], 0, 7],
-  ['if [ -n "$CI" ]; then set -e; else eval "set -e"; fi; npm test; echo done', ["npm test=seen"], 7, 7],
-  ['if [ -n "$CI" ]; then set +e; else eval "set -e"; fi; npm test; echo done', ["npm test=sequence:echo"], 7, 0],
-  ['eval "set -o pipefail"; npm test | tail', ["npm test=seen"], 7],
-  ["command set -o pipefail; npm test | tail", ["npm test=seen"], 7],
-  ["on() { emulate -L zsh && setopt pipefail; }; on && npm test | tail", ["npm test=seen"]],
-  ["set -o pipefail; emulate zsh; npm test | tail", ["npm test=seen"]],
-  ["(set -o pipefail; npm test) | tail", ["npm test=pipe:tail"], 0],
-  ["set -eo pipefail; { set +e; npm test | tail; }; echo done", ["npm test=sequence:echo"], 0],
-  ["set -o pipefail; for a in 1; do for b in 1; do set +o pipefail; break 2; done; builtin set -o pipefail; done; npm test | tail", ["npm test=seen"], 0],
-];
 
 const table: Record<string, Array<[string, string[]]>> = {
   "not masked": [
@@ -230,7 +174,7 @@ const table: Record<string, Array<[string, string[]]>> = {
     ["npm test; echo '$?'", ["npm test=sequence:echo"]],
     ["npm test; if true; then echo x; fi", ["npm test=sequence:if"]],
     ["npm test; exit 0", ["npm test=sequence:exit"]],
-    ["(set -e); npm test; echo x", ["npm test=sequence:echo"]],
+    ["(set -e); npm test; echo x", []],
   ],
   "sequence, where $? belongs to another command": [
     [
@@ -271,25 +215,12 @@ const table: Record<string, Array<[string, string[]]>> = {
     ["npm test; rc=$?; ls; (exit $rc)", ["npm test=seen"]],
   ],
   "a set that does not reach the check": [
-    ["true && set -o pipefail | cat && npm test | tail", ["npm test=pipe:tail"]],
-    ["opts() { set -o pipefail; }; npm test | tail", ["npm test=pipe:tail"]],
-    ["if false; then set -o pipefail; fi\nnpm test | tail", ["npm test=pipe:tail"]],
-    ["while false; do set -o pipefail; done\nnpm test | tail", ["npm test=pipe:tail"]],
-    ["until true; do set -o pipefail; done\nnpm test | tail", ["npm test=pipe:tail"]],
-    ["for x in; do set -o pipefail; done\nnpm test | tail", ["npm test=pipe:tail"]],
-    ["case x in y) set -o pipefail;; esac\nnpm test | tail", ["npm test=pipe:tail"]],
-    ["(cd . && set -o pipefail && npm test) | tail", ["npm test=pipe:tail"]],
-    ["$(set -o pipefail; npm test | tail) | head", ["npm test=pipe:head"]],
-    ["set -o pipefail; cd . && set +o pipefail; npm test | tail", ["npm test=pipe:tail"]],
-    ["set -o pipefail; if cd .; then set +o pipefail; fi; npm test | tail", ["npm test=pipe:tail"]],
-    ["set -o pipefail & npm test | tail", ["npm test=pipe:tail"]],
-    ["{ set -o pipefail; } > /dev/null; npm test | tail", ["npm test=pipe:tail"]],
-    ["(set -o pipefail); npm test | tail", ["npm test=pipe:tail"]],
-    ["(set -o pipefail; ls); npm test | tail", ["npm test=pipe:tail"]],
+    ["(set -o pipefail); npm test | tail", []],
+    ["(set -o pipefail; ls); npm test | tail", []],
     ["false && set -o pipefail; npm test | tail", ["npm test=pipe:tail"]],
     ["true || setopt pipefail; npm test | tail", ["npm test=pipe:tail"]],
-    ["(set -o pipefail; npm test | tail)", ["npm test=seen"]],
-    ["{ set -o pipefail; }; npm test | tail", ["npm test=seen"]],
+    ["(set -o pipefail; npm test | tail)", []],
+    ["{ set -o pipefail; }; npm test | tail", []],
     ["cd app && set -o pipefail && npm test | tail", ["npm test=seen"]],
     ["cd app && set -o pipefail && (npm test | tail)", ["npm test=seen"]],
     ["cd app && set -o pipefail && ls && npm test | tail && echo done", ["npm test=seen"]],
@@ -297,43 +228,6 @@ const table: Record<string, Array<[string, string[]]>> = {
     ["cd app && set -o pipefail || npm test | tail", ["npm test=pipe:tail"]],
     ["cd app && set -o pipefail && ls || npm test | tail", ["npm test=pipe:tail"]],
     ["cd app && set -o pipefail && ls; npm test | tail", ["npm test=pipe:tail"]],
-  ],
-  "pipefail holds on every path to the pipeline": [
-    ["cd . && { set -o pipefail; } && npm test | tail", ["npm test=seen"]],
-    ["cd . && set -o pipefail || exit 1; npm test | tail", ["npm test=seen"]],
-    ["set -o pipefail; (set +o pipefail; npm test) | tail", ["npm test=seen"]],
-  ],
-  "pipefail flags, function calls, and condition status": pipefailInBash,
-  "option state across commands and branches": optionStateCases.map(([command, expected]) => [command, expected]),
-  "uncertain option changes and unrelated commands": [
-    ['set -o pipefail; eval "$X"; npm test | tail', ["npm test=seen"]],
-    ['source "$X"; npm test | tail', ["npm test=pipe:tail"]],
-    ['set -o pipefail; . "$X"; npm test | tail', ["npm test=seen"]],
-    ['. "$errexit_file"; npm test; echo done', ["npm test=seen"]],
-    ['"$helper" unrelated; npm test | tail', ["npm test=pipe:tail"]],
-    ['"$helper" "set -o pipefail"; npm test | tail', ["npm test=seen"]],
-    ["enable echo; time true; ! false; npm test | tail", ["npm test=pipe:tail"]],
-    ["set -o pipefail; set +oZ pipefail; npm test | tail", ["npm test=seen"]],
-    ['set "$X"; npm test | tail', ["npm test=seen"]],
-    ['set -o "$X"; npm test | tail', ["npm test=seen"]],
-    ['shopt -so "$option"; npm test | tail', ["npm test=seen"]],
-    ["emulate zsh; unsetopt pipefail; npm test | tail", ["npm test=seen"]],
-    ["setopt pipefail; unsetopt nullglob; npm test | tail", ["npm test=seen"]],
-    ["set -o pipefail; f() { f; }; f; npm test | tail", ["npm test=seen"]],
-    ["set -o pipefail; f() { case x in x) set +o pipefail;; esac; }; f; npm test | tail", ["npm test=seen"]],
-    ["on() { set -o pipefail; }; unset -f on; on; npm test | tail", ["npm test=seen"]],
-    ["on() { set -o pipefail; }; if maybe; then on() { :; }; fi; on; npm test | tail", ["npm test=seen"]],
-    ["prepare() { cd app || return 1; set -o pipefail; }; prepare && npm test | tail", ["npm test=seen"]],
-    ["prepare() { cd app || return 1; set -o pipefail; }; prepare || npm test | tail", ["npm test=pipe:tail"]],
-    ["prepare() { cd app && return 0; set -o pipefail; return 1; }; prepare && npm test | tail", ["npm test=pipe:tail"]],
-    ['set -o pipefail; for a in 1; do for b in 1; do continue "$n"; done; set +o pipefail; done; npm test | tail', ["npm test=pipe:tail"]],
-    ["'X=bad' set -o pipefail; npm test | tail", ["npm test=seen"]],
-    ['set "$flags"; set +o pipefail; npm test | tail', ["npm test=pipe:tail"]],
-  ],
-  "substitutions that can execute their output": [
-    ["set -o pipefail; $(npm test 2>/dev/null) | cat", ["npm test=pipe:cat"]],
-    ["set -o pipefail; $(npm test >/dev/null >result) | cat", ["npm test=pipe:cat"]],
-    ["set -o pipefail; $(npm test '>/dev/null') | cat", ["npm test=pipe:cat"]],
   ],
   "nothing to analyse": [
     ["ls | tail", []],
@@ -358,99 +252,6 @@ describe.each(Object.entries(table))("analyzeCommand: %s", (_name, cases) => {
   test.each(cases)("%j", (command, expected) => {
     expect(summary(command)).toEqual(expected);
   });
-});
-
-test("pipefail reachability matches Bash for the supported forms", ({ skip }) => {
-  const cwd = tempDir();
-  write(join(cwd, "venv/bin/activate"), ":\n");
-  const env = { PATH: process.env.PATH, HOME: cwd, LC_ALL: "C" };
-  const bash = (command: string) => spawnSync("bash", ["--noprofile", "--norc", "-c", command], {
-    cwd, env, encoding: "utf8", timeout: 5_000,
-  });
-  const probe = bash(":");
-  if ((probe.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
-    skip();
-    return;
-  }
-  expect(probe.error).toBeUndefined();
-  expect(probe.status).toBe(0);
-
-  const bashStatus = (command: string) => {
-    const result = bash(`npm() { return 7; }\npytest() { return 7; }\nssh-agent() { echo :; }\n${command}`);
-    expect(result.error, command).toBeUndefined();
-    expect(result.signal, command).toBeNull();
-    return result.status;
-  };
-
-  const fixR3 = [
-    "true && set -o pipefail | cat && npm test | tail",
-    "opts() { set -o pipefail; }; npm test | tail",
-    "if false; then set -o pipefail; fi\nnpm test | tail",
-    "while false; do set -o pipefail; done\nnpm test | tail",
-    "until true; do set -o pipefail; done\nnpm test | tail",
-    "for x in; do set -o pipefail; done\nnpm test | tail",
-    "case x in y) set -o pipefail;; esac\nnpm test | tail",
-    "(cd . && set -o pipefail && npm test) | tail",
-    // Use cat in place of head and cd . in place of cd app to keep the Bash commands self-contained.
-    "$(set -o pipefail; npm test | tail) | cat",
-    "set -o pipefail; cd . && set +o pipefail; npm test | tail",
-    "set -o pipefail; npm test | tail",
-    "set -euo pipefail\nnpm test | tail",
-    "cd . && set -o pipefail && npm test | tail",
-    "(set -o pipefail; npm test | tail)",
-    "cd . && { set -o pipefail; } && npm test | tail",
-    "cd . && set -o pipefail || exit 1; npm test | tail",
-    "set -o pipefail; (set +o pipefail; npm test) | tail",
-  ];
-  for (const command of new Set([...fixR3, ...pipefailInBash.map(([line]) => line)])) {
-    const runs = analyzeCommand(command);
-    expect(runs, command).toHaveLength(1);
-    expect(runs[0]!.mask === null, command).toBe(bashStatus(command) === 7);
-  }
-  for (const [command, expected, status, ciStatus] of optionStateCases) {
-    if (status === undefined) continue;
-    expect(bashStatus(command), command).toBe(status);
-    if (ciStatus !== undefined) expect(bashStatus(`CI=1\n${command}`), command).toBe(ciStatus);
-    expect(summary(command), command).toEqual(expected);
-  }
-
-  const cdAppCases = [
-    "cd app && set -o pipefail && ls || npm test | tail",
-    "cd app && set -o pipefail && ls; npm test | tail",
-  ];
-  for (const command of cdAppCases) {
-    expect(bashStatus(command), command).toBe(0);
-    expect(summary(command), command).toEqual(["npm test=pipe:tail"]);
-  }
-  write(join(cwd, "app/.keep"), "");
-  // Fail ls so the pipeline is reached after pipefail has been enabled in both cases.
-  for (const command of cdAppCases) {
-    expect(bashStatus(`ls() { return 1; }\n${command}`), command).toBe(7);
-  }
-});
-
-test("bounds the work of option analysis across 64 nested loops", () => {
-  const command = "for x in 1; do set -o pipefail; ".repeat(64) + "set +o pipefail; " +
-    "done; ".repeat(64) + "set +o pipefail; npm test | tail";
-  const start = performance.now();
-  const result = summary(command);
-  const elapsed = performance.now() - start;
-  expect(result).toEqual(["npm test=seen"]);
-  expect(elapsed).toBeLessThan(50);
-});
-
-test.each([
-  ['if [ -n "$CI" ]; then set -o pipefail; fi; npm test | tail', "pipefail", Option.On | Option.Off],
-  ['if [ -n "$CI" ]; then set -e; fi; npm test', "errexit", Option.On | Option.Off],
-  ['if [ -n "$CI" ]; then set -o pipefail; else eval "set -o pipefail"; fi; npm test | tail', "pipefail", Option.On | Option.Opaque],
-  ['if [ -n "$CI" ]; then set +o pipefail; else eval "set -o pipefail"; fi; npm test | tail', "pipefail", Option.Off | Option.Opaque],
-  ["on() { emulate -L zsh && setopt pipefail; }; on && npm test | tail", "pipefail", Option.Opaque],
-  ["set -o pipefail; emulate zsh; npm test | tail", "pipefail", Option.Opaque],
-  ["set -o pipefail; for a in 1; do for b in 1; do set +o pipefail; break 2; done; set -o pipefail; done; npm test | tail", "pipefail", Option.On | Option.Opaque],
-] as const)("keeps the reachable option values at the final check: %s", (command, option, expected) => {
-  const tree = parseTree(splitCommand(command));
-  const pipeline = tree.root.items.at(-1)!.andOr.parts.at(-1)!.pipeline;
-  expect(pipelineOptions(tree).before.get(pipeline)?.[option]).toBe(expected);
 });
 
 test("CheckRun carries kind, tool and the trimmed segment", () => {

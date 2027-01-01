@@ -175,17 +175,23 @@ npm test & pid=$!; wait $pid     # keeps it
 ## Limits
 
 - Shell parsing is heuristic. When in doubt, a run is not counted or not called lost.
-- The report and guard ignore paths with unreadable option settings, such as settings made through
-  `eval`, options built from variables, `emulate`, or `command set`. A check can lose its exit code
-  and trigger the guard if a path reaches its pipeline with `pipefail` off, as when only one branch
-  of an `if` runs `set -o pipefail`.
-- Option settings inside sourced files are invisible to the analysis.
-- `setopt` is interpreted as a zsh command.
 - Not analysed: the bodies of `bash -c '...'`, `$(...)`, functions and `case` branches; a check used as
   a condition (`if npm test; then`, `! npm test`); and scripts of your own that only have "test"
   somewhere in their name.
 - `set -e` is taken to protect everything after it, although a shell ignores a failure on the left of
   `&&`: `set -e; npm test && echo ok; echo done` counts as seen.
+- pipefail skips commands with option settings it cannot place. This includes settings inside a group,
+  subshell, function, `if` or loop, in a pipeline or background job, behind `eval` or `command`, or
+  inside quotes. It also includes `set`, `setopt` and `unsetopt` with nonliteral arguments, all
+  `shopt` and `emulate` commands, and settings that turn options off after `&&` or `||`. These checks
+  go uncounted and the guard lets them run. A command that merely has `set` as an argument, such as
+  `npm config set`, is treated the same way.
+- A top-level `set -o pipefail` after `&&` or `||` can protect a later check only within the same
+  `&&` chain. A piped check in a separate statement still counts as lost, as in
+  `cd app && set -o pipefail || exit 1; npm test | tail`.
+- pipefail reads `setopt` and `unsetopt` as zsh commands. In Bash they fail without changing options.
+- Settings in sourced files, functions or aliases defined elsewhere, and strings assembled for `eval`
+  are invisible to the analysis.
 - "failed, but the command exited 0" is what the output and the command said, not what the agent
   reported. It includes runs that were meant to fail, such as running a new test before the fix.
   pipefail does not judge intent.
@@ -197,6 +203,12 @@ npm test & pid=$!; wait $pid     # keeps it
   is followed by another run of the same kind of check is not counted.
 - Commands over 65,536 characters are not analysed; the report says how many. The hooks let commands
   over 16,384 characters run.
+- `hook uninstall` removes hooks whose command contains the scope's vendored `pipefail/dist/cli.js`
+  path as a standalone token, including hooks written by hand.
+- `hook uninstall --project` leaves an empty `.claude` directory when the project had none.
+- The installer refuses settings symlink chains with more than 32 links.
+- If `CLAUDE_CONFIG_DIR` points to a project's `.claude` directory, a global `hook uninstall` deletes
+  the vendored copy used by that project's `--local` install.
 - Windows is untested.
 - Claude Code only, for now.
 

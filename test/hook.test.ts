@@ -14,23 +14,6 @@ const pre = async (command: unknown, tool = "Bash") =>
   cli(["hook", "pre-tool-use"], { input: JSON.stringify({ tool_name: tool, tool_input: { command } }) });
 
 describe("pre-tool-use", () => {
-  test.each([
-    'eval "set -o pipefail"; npm test | tail',
-    "command set -o pipefail; npm test | tail",
-    'if [ -n "$CI" ]; then set -o pipefail; else eval "set -o pipefail"; fi; npm test | tail',
-  ])("lets a check through when all option paths are enabled or opaque: %s", async (command) => {
-    expect(await pre(command)).toMatchObject({ code: 0, out: "" });
-  });
-
-  test.each([
-    'if [ -n "$CI" ]; then set -o pipefail; fi; npm test | tail',
-    'if [ -n "$CI" ]; then set +o pipefail; else eval "set -o pipefail"; fi; npm test | tail',
-  ])("denies a check when a path reaches it with pipefail off: %s", async (command) => {
-    const { code, out } = await pre(command);
-    expect(code).toBe(0);
-    expect(JSON.parse(out).hookSpecificOutput.permissionDecision).toBe("deny");
-  });
-
   test("denies with a rewrite, in the exact shape", async () => {
     const { code, out } = await pre("npx vitest run | tail -3");
     expect(code).toBe(0);
@@ -49,6 +32,20 @@ describe("pre-tool-use", () => {
   test("accepts its own suggestion and the opt-out marker", async () => {
     expect((await pre("set -o pipefail; npx vitest run | tail -3")).out).toBe("");
     expect((await pre("npx vitest run | tail -3 # pipefail: ok")).out).toBe("");
+  });
+
+  test.each([
+    'eval "set -o pipefail"; npm test | tail',
+    "(set -o pipefail); npm test | tail",
+    "set -e | cat; npm test | tail",
+  ])("lets commands with doubtful options through: %s", async (command) => {
+    expect(await pre(command)).toEqual({ code: 0, out: "", err: "" });
+  });
+
+  test("still denies a pipe after a plain pipefail reset", async () => {
+    const { code, out } = await pre("set +o pipefail; npm test | tail");
+    expect(code).toBe(0);
+    expect(JSON.parse(out).hookSpecificOutput.permissionDecision).toBe("deny");
   });
 
   test.each([
@@ -123,6 +120,9 @@ describe("post-tool-use", () => {
   });
   test("stderr counts too", async () => {
     expect(await post("python -m unittest | cat", "", "Ran 3 tests in 0.1s\n\nFAILED (failures=1)")).toContain("FAILED.");
+  });
+  test("silent on a failure when the command has doubtful options", async () => {
+    expect(await post("command set -o pipefail; npm test | tail", "      Tests  1 failed | 4 passed (5)")).toBe("");
   });
   test("silent when the output passed or the exit code was visible", async () => {
     expect(await post("npm test | tail -5", "      Tests  5 passed (5)")).toBe("");

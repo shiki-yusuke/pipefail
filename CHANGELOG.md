@@ -10,11 +10,8 @@
   published on the next install or uninstall for that settings file.
 - The installer detects permission changes made while it runs and restores the previous vendored
   copy if publishing its replacement fails.
-- Shell analysis reads combined `set` flags and follows option changes through function calls and
-  conditional branches. A path with a known disabled option can hide a check's exit code and
-  trigger the guard, including when only one branch enables `pipefail`. The report and guard
-  ignore paths with unreadable settings from `eval`, variable-built options, `emulate`, or
-  `command set`.
+- The scan trusts background notices only at the start of the first or last non-blank line of a tool result.
+- Commands with shell option settings that pipefail cannot place are skipped by the analysis.
 
 ## 0.1.0
 
@@ -30,6 +27,3 @@ First release.
 - `pipefail demo`: the report on bundled synthetic transcripts.
 - Hook installation keeps the previous backup if writing its replacement fails. Installation and
   removal stop when they find a broken settings link or detect an edit made while they run.
-- Shell analysis credits `set -o pipefail` only when it is guaranteed to apply to the shell running
-  the pipeline. Settings inside subshells, function definitions and branches no longer imply
-  protection for an outer pipeline.
