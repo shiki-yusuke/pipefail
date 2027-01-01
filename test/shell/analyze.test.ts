@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { describe, expect, test } from "vitest";
 import { analyzeCommand, isLost } from "../../src/shell/analyze.js";
 import { suggestFix } from "../../src/shell/fix.js";
+import { tempDir } from "../helpers.js";
 
 /** `npm test=pipe:tail`, `tsc=seen`, `pytest=sequence:echo+printed` */
 function summary(command: string): string[] {
@@ -9,6 +11,29 @@ function summary(command: string): string[] {
     return `${r.tool}=${mask}${r.mask && r.exitPrinted ? "+printed" : ""}${r.optedOut ? "+opted-out" : ""}`;
   });
 }
+
+const pipefailInBash: Array<[string, string[]]> = [
+  ["set -o pipefail; set +oe pipefail; npm test | tail", ["npm test=pipe:tail"]],
+  ["set -ox pipefail; npm test | tail", ["npm test=seen"]],
+  ["set -eo pipefail; npm test | tail", ["npm test=seen"]],
+  ["set -oe pipefail; npm test | tail", ["npm test=seen"]],
+  ["set -o errexit -o pipefail; npm test | tail", ["npm test=seen"]],
+  ["set -o pipefail -o errexit; npm test | tail", ["npm test=seen"]],
+  ["set -oo pipefail errexit; npm test | tail", ["npm test=seen"]],
+  ["set -o pipefail; set +oo errexit pipefail; npm test | tail", ["npm test=pipe:tail"]],
+  ["set -o pipefail; set + +o pipefail; npm test | tail", ["npm test=pipe:tail"]],
+  ["set -o pipefail; set +o errexit; npm test | tail", ["npm test=seen"]],
+  ["set -o pipefail; set -o; npm test | tail", ["npm test=seen"]],
+  ["set -o pipefail; off() { set +o pipefail; }; cd . && off; npm test | tail", ["npm test=pipe:tail"]],
+  ["on() { set -o pipefail; }; on; npm test | tail", ["npm test=seen"]],
+  ["on() { set -o pipefail; }; npm test | tail", ["npm test=pipe:tail"]],
+  ["if set -o pipefail; then npm test | tail; fi", ["npm test=seen"]],
+  ["if false; then :; elif set -o pipefail; then npm test | tail; fi", ["npm test=seen"]],
+  ["set -o pipefail 2>/dev/null && npm test | tail", ["npm test=seen"]],
+  ["set -o pipefail; if true; then (set +o pipefail); fi; npm test | tail", ["npm test=seen"]],
+  ["set -o pipefail; if true; then set +o pipefail; fi; npm test | tail", ["npm test=pipe:tail"]],
+  ["set -o pipefail; $(npm test >/dev/null) | cat", ["npm test=seen"]],
+];
 
 const table: Record<string, Array<[string, string[]]>> = {
   "not masked": [
@@ -215,6 +240,20 @@ const table: Record<string, Array<[string, string[]]>> = {
     ["npm test; rc=$?; ls; (exit $rc)", ["npm test=seen"]],
   ],
   "a set that does not reach the check": [
+    ["true && set -o pipefail | cat && npm test | tail", ["npm test=pipe:tail"]],
+    ["opts() { set -o pipefail; }; npm test | tail", ["npm test=pipe:tail"]],
+    ["if false; then set -o pipefail; fi\nnpm test | tail", ["npm test=pipe:tail"]],
+    ["while false; do set -o pipefail; done\nnpm test | tail", ["npm test=pipe:tail"]],
+    ["until true; do set -o pipefail; done\nnpm test | tail", ["npm test=pipe:tail"]],
+    ["for x in; do set -o pipefail; done\nnpm test | tail", ["npm test=pipe:tail"]],
+    ["case x in y) set -o pipefail;; esac\nnpm test | tail", ["npm test=pipe:tail"]],
+    ["(cd . && set -o pipefail && npm test) | tail", ["npm test=pipe:tail"]],
+    ["(set -o pipefail; npm test) | tail", ["npm test=pipe:tail"]],
+    ["$(set -o pipefail; npm test | tail) | head", ["npm test=pipe:head"]],
+    ["set -o pipefail; cd . && set +o pipefail; npm test | tail", ["npm test=pipe:tail"]],
+    ["set -o pipefail; if cd .; then set +o pipefail; fi; npm test | tail", ["npm test=pipe:tail"]],
+    ["set -o pipefail & npm test | tail", ["npm test=pipe:tail"]],
+    ["{ set -o pipefail; } > /dev/null; npm test | tail", ["npm test=pipe:tail"]],
     ["(set -o pipefail); npm test | tail", ["npm test=pipe:tail"]],
     ["(set -o pipefail; ls); npm test | tail", ["npm test=pipe:tail"]],
     ["false && set -o pipefail; npm test | tail", ["npm test=pipe:tail"]],
@@ -228,6 +267,29 @@ const table: Record<string, Array<[string, string[]]>> = {
     ["cd app && set -o pipefail || npm test | tail", ["npm test=pipe:tail"]],
     ["cd app && set -o pipefail && ls || npm test | tail", ["npm test=pipe:tail"]],
     ["cd app && set -o pipefail && ls; npm test | tail", ["npm test=pipe:tail"]],
+  ],
+  "pipefail holds on every path to the pipeline": [
+    ["cd . && { set -o pipefail; } && npm test | tail", ["npm test=seen"]],
+    ["cd . && set -o pipefail || exit 1; npm test | tail", ["npm test=seen"]],
+    ["set -o pipefail; (set +o pipefail; npm test) | tail", ["npm test=seen"]],
+  ],
+  "pipefail flags, function calls, and condition status": pipefailInBash,
+  // Bash can leave pipefail on when an opaque command does nothing, such as eval with an empty X.
+  // These deliberately test the analyzer's conservative result without comparing Bash statuses.
+  "pipefail cannot be guaranteed": [
+    ['set -o pipefail; eval "$X"; npm test | tail', ["npm test=pipe:tail"]],
+    ['set -o pipefail; source "$X"; npm test | tail', ["npm test=pipe:tail"]],
+    ['set -o pipefail; . "$X"; npm test | tail', ["npm test=pipe:tail"]],
+    ["set -o pipefail; set +oZ pipefail; npm test | tail", ["npm test=pipe:tail"]],
+    ['set -o pipefail; set "$X"; npm test | tail', ["npm test=pipe:tail"]],
+    ["set -o pipefail; f() { f; }; f; npm test | tail", ["npm test=pipe:tail"]],
+    ["set -o pipefail; f() { case x in x) set +o pipefail;; esac; }; f; npm test | tail", ["npm test=pipe:tail"]],
+    ["set -o pipefail; if cd .; then f() { set +o pipefail; }; fi; f; npm test | tail", ["npm test=pipe:tail"]],
+    ["on() { set -o pipefail; }; unset -f on; on; npm test | tail", ["npm test=pipe:tail"]],
+    ["on() { return 0; set -o pipefail; }; on; npm test | tail", ["npm test=pipe:tail"]],
+    ["set -o pipefail; $(npm test 2>/dev/null) | cat", ["npm test=pipe:cat"]],
+    ["set -o pipefail; $(npm test >/dev/null >result) | cat", ["npm test=pipe:cat"]],
+    ["set -o pipefail; $(npm test '>/dev/null') | cat", ["npm test=pipe:cat"]],
   ],
   "nothing to analyse": [
     ["ls | tail", []],
@@ -252,6 +314,51 @@ describe.each(Object.entries(table))("analyzeCommand: %s", (_name, cases) => {
   test.each(cases)("%j", (command, expected) => {
     expect(summary(command)).toEqual(expected);
   });
+});
+
+test("pipefail reachability matches Bash for the supported forms", ({ skip }) => {
+  const cwd = tempDir();
+  const env = { PATH: process.env.PATH, HOME: cwd, LC_ALL: "C" };
+  const bash = (command: string) => spawnSync("bash", ["--noprofile", "--norc", "-c", command], {
+    cwd, env, encoding: "utf8", timeout: 5_000,
+  });
+  const probe = bash(":");
+  if ((probe.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+    skip();
+    return;
+  }
+  expect(probe.error).toBeUndefined();
+  expect(probe.status).toBe(0);
+
+  const fixR3 = [
+    "true && set -o pipefail | cat && npm test | tail",
+    "opts() { set -o pipefail; }; npm test | tail",
+    "if false; then set -o pipefail; fi\nnpm test | tail",
+    "while false; do set -o pipefail; done\nnpm test | tail",
+    "until true; do set -o pipefail; done\nnpm test | tail",
+    "for x in; do set -o pipefail; done\nnpm test | tail",
+    "case x in y) set -o pipefail;; esac\nnpm test | tail",
+    "(cd . && set -o pipefail && npm test) | tail",
+    "(set -o pipefail; npm test) | tail",
+    // Use cat in place of head and cd . in place of cd app to keep the Bash commands self-contained.
+    "$(set -o pipefail; npm test | tail) | cat",
+    "set -o pipefail; cd . && set +o pipefail; npm test | tail",
+    "set -o pipefail; npm test | tail",
+    "set -euo pipefail\nnpm test | tail",
+    "cd . && set -o pipefail && npm test | tail",
+    "(set -o pipefail; npm test | tail)",
+    "cd . && { set -o pipefail; } && npm test | tail",
+    "cd . && set -o pipefail || exit 1; npm test | tail",
+    "set -o pipefail; (set +o pipefail; npm test) | tail",
+  ];
+  for (const command of new Set([...fixR3, ...pipefailInBash.map(([line]) => line)])) {
+    const result = bash(`npm() { return 7; }\n${command}`);
+    expect(result.error, command).toBeUndefined();
+    expect(result.signal, command).toBeNull();
+    const runs = analyzeCommand(command);
+    expect(runs, command).toHaveLength(1);
+    expect(runs[0]!.mask === null, command).toBe(result.status === 7);
+  }
 });
 
 test("CheckRun carries kind, tool and the trimmed segment", () => {

@@ -93,6 +93,7 @@ the change without making it, and `npx pipefail hook uninstall` to remove it.
 
 The settings file is written back as two-space JSON, so its formatting can change. What it held before
 the latest install is kept in `settings.json.pipefail-backup`.
+The installer can overwrite a settings save made by another program in the final instant before replacement, and it can write outside the project if another program swaps directories while it runs.
 
 - **guard** (default) blocks a command that hides the exit code of a check, and tells the agent
   what to run instead: `set -o pipefail; npm test 2>&1 | tail -20`. `grep` exits 1 when nothing

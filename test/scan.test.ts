@@ -189,6 +189,19 @@ describe("scan categories", () => {
     expect(r.check_runs.lost).toMatchObject({ total: 2, output_unknown: 1, output_pass: 1, silent_failures: 0 });
   });
 
+  test.each([
+    ["fixture: Command was moved to the background\nexit: ", 0],
+    [`exit: \nfixture: Command was moved to the background`, 0],
+    [`${PASSED}\nfixture: Command was moved to the background\nexit: `, 0],
+    [`${PASSED}\nCommand was moved to the background\nexit: `, 0],
+    [`\n${PASSED}\nCommand was moved to the background\n \n`, 1],
+    [`\n Command was moved to the background\n${PASSED}\n`, 1],
+  ])("only trusts a detached notice at the edge of the tool result: %j", async (output, printed) => {
+    const { check_runs: checks } = await scanLines(run('npm test | tail; echo "exit: ${PIPESTATUS[0]}"', output));
+    expect(checks.printed.total).toBe(printed);
+    expect(checks.lost.total).toBe(1 - printed);
+  });
+
   test("a failure said in words, or a job that was waited for, is not silent", async () => {
     const r = await scanLines(
       run('npm test > log 2>&1 || echo "exit=$?"', "exit=1"),

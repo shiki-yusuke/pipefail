@@ -13,20 +13,26 @@ function unquote(raw: string): string {
   return raw;
 }
 
-/**
- * The words of one simple command: quotes removed, redirections dropped,
- * unquoted parentheses returned as words of their own.
- */
-export function shellWords(text: string): string[] {
+interface Redirect {
+  op: string;
+  fd: string;
+  target?: string;
+}
+
+/** Read the words and redirections of a simple command without performing expansions. */
+export function readShellCommand(text: string): { words: string[]; redirects: Redirect[] } {
   const words: string[] = [];
+  const redirects: Redirect[] = [];
   let word = "";
-  let started = false;
-  let skipNext = false; // the next word is a redirection target
+  let start = -1;
+  let redirectTo: Redirect | undefined;
   const end = (): void => {
-    if (started && !skipNext) words.push(word);
-    if (started) skipNext = false;
+    if (start === -1) return;
+    if (redirectTo) redirectTo.target = word;
+    else words.push(word);
     word = "";
-    started = false;
+    start = -1;
+    redirectTo = undefined;
   };
   for (let i = 0; i < text.length; ) {
     const c = text[i]!;
@@ -49,15 +55,19 @@ export function shellWords(text: string): string[] {
     }
     const redirect = /^(?:&>>?|<<<|<<[-~]?|<>|[<>]&|>>|>\||[<>])/.exec(text.slice(i, i + 3));
     if (redirect && text[i + 1] !== "(") {
-      if (/^\d+$/.test(word)) {
+      let fd = "";
+      if (start !== -1 && !redirectTo && !redirect[0].startsWith("&") && /^\d+$/.test(text.slice(start, i))) {
+        fd = word;
         word = "";
-        started = false;
+        start = -1;
       }
       end();
-      skipNext = true;
+      redirectTo = { op: redirect[0], fd };
+      redirects.push(redirectTo);
       i += redirect[0].length;
       continue;
     }
+    if (start === -1) start = i;
     const next = skipOpaque(text, i);
     if (next > i) {
       word += unquote(text.slice(i, next));
@@ -66,10 +76,14 @@ export function shellWords(text: string): string[] {
       word += c;
       i++;
     }
-    started = true;
   }
   end();
-  return words;
+  return { words, redirects };
+}
+
+/** Command words with quotes removed and unquoted parentheses as words of their own. */
+export function shellWords(text: string): string[] {
+  return readShellCommand(text).words;
 }
 
 export function baseName(word: string): string {

@@ -115,7 +115,14 @@ function isPrinted(run: CheckRun, output: string, detached: boolean): boolean {
 
 /** The harness answered before the command ended: the result holds no output to read. */
 const DETACHED =
-  /\bCommand (?:running in background with ID:|was moved to the background|did not complete within its \S+ timeout and was moved to)/;
+  /^Command (?:running in background with ID:|was moved to the background|did not complete within its \S+ timeout and was moved to)/;
+
+function hasDetachedNotice(output: string): boolean {
+  const text = output.trim();
+  const firstBreak = text.indexOf("\n");
+  if (firstBreak === -1) return DETACHED.test(text);
+  return DETACHED.test(text.slice(0, firstBreak)) || DETACHED.test(text.slice(text.lastIndexOf("\n") + 1).trimStart());
+}
 
 /** The harness answered, but the command never ran: rejected by the user, a rule or a hook. */
 const NOT_EXECUTED =
@@ -153,6 +160,7 @@ export async function scanTranscript(file: TranscriptFile, seen: Set<string> = n
 
   const finish = (call: PendingCommand, isError: boolean, text: string): void => {
     const verdicts: OutputVerdict[] = judgeRuns(call.runs, text);
+    const detached = call.background === true || hasDetachedNotice(text);
     call.runs.forEach((run, i) => {
       const { verdict, summary } = verdicts[i]!;
       const record: ExecutedRun = { kind: run.kind, start: call.position, end: position };
@@ -169,7 +177,7 @@ export async function scanTranscript(file: TranscriptFile, seen: Set<string> = n
         if (isError && call.runs.length === 1) checks.seen.failed++;
         return;
       }
-      if (isPrinted(run, text, call.background === true || DETACHED.test(text))) {
+      if (isPrinted(run, text, detached)) {
         checks.printed.total++;
         return;
       }

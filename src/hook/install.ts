@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import {
-  chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, closeSync, cpSync, existsSync, fchmodSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 export type Scope = "global" | "project" | "local";
 export type Mode = "guard" | "warn";
@@ -29,6 +31,11 @@ const isObject = (v: unknown): v is Json => typeof v === "object" && v !== null 
 
 class Refusal extends Error {}
 
+function isWithin(dir: string, target: string): boolean {
+  const path = relative(dir, target);
+  return path !== ".." && !path.startsWith(".." + sep) && !isAbsolute(path);
+}
+
 export function hookPaths(scope: Scope, ctx: HookContext): { settings: string; vendored: string } {
   const dir = scope === "global" ? ctx.env.CLAUDE_CONFIG_DIR || join(ctx.home, ".claude") : join(ctx.cwd, ".claude");
   return {
@@ -43,11 +50,29 @@ function hookEntry(scope: Scope, mode: Mode, vendored: string): Json {
   return { matcher: "Bash", hooks: [{ type: "command", command, timeout: 5 }] };
 }
 
-function readSettings(path: string): Json {
-  if (!existsSync(path)) return {};
+function lstatIfPresent(path: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
+  }
+}
+
+interface SettingsSnapshot {
+  settings: Json;
+  file?: string;
+  original?: Buffer;
+  mode?: number;
+}
+
+function readSettings(path: string, file: string | undefined): SettingsSnapshot {
+  if (file === undefined) return { settings: {} };
+  const mode = statSync(file).mode & 0o7777;
+  const original = readFileSync(file);
   let settings: unknown;
   try {
-    settings = JSON.parse(readFileSync(path, "utf8"));
+    settings = JSON.parse(original.toString("utf8"));
   } catch {
     throw new Refusal(`${path} is not valid JSON. Nothing was changed; fix the file and try again.`);
   }
@@ -61,54 +86,110 @@ function readSettings(path: string): Json {
   ) {
     throw new Refusal(`${path} does not have the shape of a Claude Code settings file. Nothing was changed.`);
   }
-  return settings;
+  return { settings, file, original, mode };
 }
 
 /**
  * A project's `.claude` directory and settings file come with the repository, so they can be links
  * that somebody else made. Such a link must not lead out of the project.
  */
-function checkContained(scope: Scope, path: string, ctx: HookContext): void {
-  if (scope === "global") return;
-  const root = realpathSync(ctx.cwd);
+function checkContained(scope: Scope, path: string, ctx: HookContext): string | undefined {
+  const root = scope === "global" ? undefined : realpathSync(ctx.cwd);
   for (const entry of [dirname(path), path]) {
-    if (!existsSync(entry)) continue;
-    const inside = relative(root, realpathSync(entry));
-    if (inside.startsWith("..") || isAbsolute(inside)) {
+    const info = lstatIfPresent(entry);
+    if (!info) return undefined;
+    let target: string;
+    try {
+      target = realpathSync(entry);
+    } catch (error) {
+      if (!info.isSymbolicLink()) throw error;
+      const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
+      const reason = missing ? "whose target does not exist" : "whose target could not be resolved";
+      throw new Refusal(`${entry} is a link ${reason}. Nothing was changed.`);
+    }
+    if (root !== undefined && !isWithin(root, target)) {
       throw new Refusal(`${entry} is a link that leads out of this project. Nothing was changed.`);
     }
+    if (entry === path) return target;
   }
+  return undefined;
 }
 
-/** Write a new file. Whatever has the name now is removed first: a link is unlinked, never written through. */
-function writeFresh(path: string, content: string | Uint8Array, mode: number): void {
-  rmSync(path, { force: true });
-  writeFileSync(path, content, { flag: "wx", mode });
-}
-
-/**
- * Replace the settings file in one step, so that nobody reads half of it. With `backup`,
- * the content it replaces is kept next to it, and the path of that copy is returned.
- */
-function writeSettings(path: string, settings: Json, backup: boolean): string | undefined {
-  const text = `${JSON.stringify(settings, null, 2)}\n`;
-  mkdirSync(dirname(path), { recursive: true });
-  const exists = existsSync(path);
-  if (exists && readFileSync(path, "utf8") === text) return undefined;
-  const mode = exists ? statSync(path).mode & 0o777 : 0o666;
-  const copy = exists && backup ? `${path}.pipefail-backup` : undefined;
-  if (copy) writeFresh(copy, readFileSync(path), mode);
-  const file = exists ? realpathSync(path) : path; // a symbolic link stays one
-  const temporary = `${file}.pipefail-${process.pid}.tmp`;
+/** Return a complete temporary file next to its destination. Only clean up after a successful open. */
+function stageFile(path: string, content: string | Buffer, mode: number | undefined): string {
+  const temporary = join(dirname(path), `.pipefail-${randomUUID()}.tmp`);
+  const fd = openSync(temporary, "wx", mode === undefined ? 0o666 : 0o600);
   try {
-    writeFresh(temporary, text, mode);
-    if (exists) chmodSync(temporary, mode);
-    renameSync(temporary, file);
+    try {
+      writeFileSync(fd, content);
+      if (mode !== undefined) fchmodSync(fd, mode);
+    } finally {
+      closeSync(fd);
+    }
   } catch (error) {
     rmSync(temporary, { force: true });
     throw error;
   }
-  return copy;
+  return temporary;
+}
+
+/**
+ * Replace settings in one step. On install, prepare the backup and settings before publishing either.
+ */
+function writeSettings(
+  path: string,
+  current: SettingsSnapshot,
+  checkTarget: () => string | undefined,
+  install?: () => void,
+): string | undefined {
+  const { settings, file: initialTarget, original, mode } = current;
+  const text = `${JSON.stringify(settings, null, 2)}\n`;
+  const changed = () => new Refusal(`${path} changed while pipefail was running. Run the command again.`);
+  const checkUnchanged = (directory?: string): void => {
+    const target = checkTarget();
+    if (target !== initialTarget || (directory !== undefined && realpathSync(dirname(path)) !== directory)) throw changed();
+    if (target !== undefined) {
+      try {
+        if (!original?.equals(readFileSync(target))) throw changed();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") throw changed();
+        throw error;
+      }
+    }
+  };
+  if (original?.equals(Buffer.from(text))) {
+    checkUnchanged();
+    install?.();
+    return undefined;
+  }
+
+  mkdirSync(dirname(path), { recursive: true });
+  const directory = realpathSync(dirname(path));
+  const file = initialTarget ?? join(directory, basename(path)); // a symbolic link stays one
+  const copy = `${join(directory, basename(path))}.pipefail-backup`;
+  if (install && file === copy) {
+    throw new Refusal(`${path} resolves to its own backup path. Nothing was changed.`);
+  }
+  const temporary = stageFile(file, text, mode);
+  let backup: string | undefined;
+  let settingsWritten = false;
+  try {
+    if (install) {
+      if (original) backup = stageFile(copy, original, mode);
+      checkUnchanged(directory);
+      install();
+    }
+    checkUnchanged(directory);
+    renameSync(temporary, file);
+    settingsWritten = true;
+    if (backup === undefined) return undefined;
+    renameSync(backup, copy);
+    return `${path}.pipefail-backup`;
+  } catch (error) {
+    if (!settingsWritten) rmSync(temporary, { force: true });
+    if (backup) rmSync(backup, { force: true });
+    throw error;
+  }
 }
 
 const slashes = (path: string): string => path.replace(/\\/g, "/");
@@ -161,7 +242,7 @@ function removeOurs(settings: Json, ours: (hook: unknown) => boolean, event?: st
 
 /** Refuse to delete a directory that this tool did not create. */
 function checkVendored(dir: string): void {
-  if (!existsSync(dir)) return;
+  if (!lstatIfPresent(dir)) return;
   try {
     if (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).name === VENDORED_NAME) return;
   } catch {
@@ -170,17 +251,49 @@ function checkVendored(dir: string): void {
   throw new Refusal(`${dir} exists but was not created by pipefail. Nothing was changed.`);
 }
 
-function vendor(ctx: HookContext, dir: string): void {
+function otherSettings(scope: Scope, ctx: HookContext): string | undefined {
+  return scope === "global" ? undefined : hookPaths(scope === "project" ? "local" : "project", ctx).settings;
+}
+
+/** Neither settings file may live in the directory that install or uninstall can remove. */
+function checkSettingsOutsideVendor(dir: string, path: string, target: string | undefined, other: string | undefined): void {
+  if (!lstatIfPresent(dir)) return;
+  const vendorRoot = realpathSync(dir);
+  const check = (settings: string, file: string | undefined): void => {
+    if (file !== undefined && isWithin(vendorRoot, file)) {
+      throw new Refusal(`${settings} resolves inside ${dir}. Nothing was changed.`);
+    }
+  };
+  check(path, target);
+  if (other !== undefined) {
+    let file: string;
+    try {
+      file = realpathSync(other);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    check(other, file);
+  }
+}
+
+function vendor(ctx: HookContext, dir: string, checkSettings: () => void): void {
   const target = join(dir, "dist");
   if (existsSync(target) && realpathSync(target) === realpathSync(ctx.distDir)) return; // running from the copy itself
-  const staging = `${dir}.new`;
-  rmSync(staging, { recursive: true, force: true });
-  mkdirSync(staging, { recursive: true });
-  cpSync(ctx.distDir, join(staging, "dist"), { recursive: true });
-  const manifest = { name: VENDORED_NAME, version: ctx.version, type: "module" };
-  writeFileSync(join(staging, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-  rmSync(dir, { recursive: true, force: true });
-  renameSync(staging, dir);
+  const staging = mkdtempSync(`${dir}.new-`);
+  try {
+    cpSync(ctx.distDir, join(staging, "dist"), { recursive: true });
+    const manifest = { name: VENDORED_NAME, version: ctx.version, type: "module" };
+    writeFileSync(join(staging, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    chmodSync(staging, 0o777 & ~process.umask());
+    checkVendored(dir);
+    checkSettings();
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(staging, dir);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 function guarded(fn: () => string): Outcome {
@@ -197,19 +310,23 @@ const scopeFlag = (scope: Scope): string => (scope === "global" ? "" : ` --${sco
 export function installHook(scope: Scope, mode: Mode, ctx: HookContext): Outcome {
   const { settings: path, vendored } = hookPaths(scope, ctx);
   return guarded(() => {
-    checkContained(scope, path, ctx);
-    const settings = readSettings(path);
+    const checkTarget = () => checkContained(scope, path, ctx);
+    const target = checkTarget();
+    const other = otherSettings(scope, ctx);
     checkVendored(vendored);
+    checkSettingsOutsideVendor(vendored, path, target, other);
+    const current = readSettings(path, target);
+    const { settings } = current;
     if (!existsSync(join(ctx.distDir, "cli.js"))) throw new Refusal(`${ctx.distDir} has no cli.js. Run the build first.`);
-    vendor(ctx, vendored);
-
     const event = EVENTS[mode];
     const { removed, index } = removeOurs(settings, (h) => isOurs(h, scope, vendored), event);
     settings.hooks ??= {};
     const hooks = settings.hooks as Json;
     const entries = (hooks[event] ??= []) as unknown[];
     entries.splice(index === -1 ? entries.length : index, 0, hookEntry(scope, mode, vendored));
-    const backup = writeSettings(path, settings, true);
+    const backup = writeSettings(path, current, checkTarget, () => {
+      vendor(ctx, vendored, () => checkSettingsOutsideVendor(vendored, path, checkTarget(), other));
+    });
 
     const effect =
       mode === "guard"
@@ -236,18 +353,19 @@ export function printHook(scope: Scope, mode: Mode, ctx: HookContext): Outcome {
 export function uninstallHook(scope: Scope, ctx: HookContext): Outcome {
   const { settings: path, vendored } = hookPaths(scope, ctx);
   return guarded(() => {
-    checkContained(scope, path, ctx);
-    const settings = readSettings(path);
+    const checkTarget = () => checkContained(scope, path, ctx);
+    const target = checkTarget();
+    const other = otherSettings(scope, ctx);
     checkVendored(vendored);
+    checkSettingsOutsideVendor(vendored, path, target, other);
+    const current = readSettings(path, target);
     const lines: string[] = [];
-    const { removed } = removeOurs(settings, (h) => isOurs(h, scope, vendored));
+    const { removed } = removeOurs(current.settings, (h) => isOurs(h, scope, vendored));
     if (removed > 0) {
-      writeSettings(path, settings, false);
+      writeSettings(path, current, checkTarget);
       lines.push(`Removed the pipefail hook from ${path}`);
     }
     // project and local settings share one copy: keep it while the other file still uses it
-    const sibling = scope === "project" ? "local" : scope === "local" ? "project" : undefined;
-    const other = sibling ? hookPaths(sibling, ctx).settings : undefined;
     if (existsSync(vendored)) {
       if (other && existsSync(other) && readFileSync(other, "utf8").includes(PROJECT_CLI)) {
         lines.push(`Kept ${vendored}: ${other} still uses it`);

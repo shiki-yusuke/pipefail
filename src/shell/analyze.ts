@@ -1,9 +1,10 @@
 import { type CheckKind, classifySegment } from "./classify.js";
+import { DEFAULT_OPTIONS, pipelineOptions } from "./options.js";
 import { expandableText } from "./scanner.js";
 import { commentsOf, splitCommand } from "./split.js";
 import { type StatusSource, echoPatterns, isDiscarded, readsStatus } from "./status.js";
 import { type Command, type Group, type Leaf, type List, type Pipeline, commandWord, parseTree } from "./tree.js";
-import { shellWords } from "./words.js";
+import { readShellCommand, shellWords } from "./words.js";
 
 export type { CheckKind } from "./classify.js";
 export type MaskType = "pipe" | "or" | "sequence" | "background";
@@ -34,11 +35,6 @@ export function isLost(run: CheckRun): boolean {
   return run.mask !== null && !run.exitPrinted && !run.optedOut;
 }
 
-interface ShellOptions {
-  pipefail: boolean;
-  errexit: boolean;
-}
-
 /** The group whose list a command belongs to, or null at the top level. */
 const groupAround = (command: Command): Group | null => command.parent.parent.parent.parent;
 
@@ -47,63 +43,6 @@ function enclosingLists(command: Command): Set<List> {
   const lists = new Set<List>();
   for (let c: Command | null = command; c; c = groupAround(c)) lists.add(c.parent.parent.parent);
   return lists;
-}
-
-/** `cd app && set -o pipefail && check | tail`: the check runs only when the `set` before it did. */
-function guards(setter: Leaf, leaf: Leaf): boolean {
-  const chain = setter.parent.parent;
-  const from = chain.parts.findIndex((part) => part.pipeline === setter.parent);
-  for (let c: Command | null = leaf; c; c = groupAround(c)) {
-    if (c.parent.parent !== chain) continue;
-    const to = chain.parts.findIndex((part) => part.pipeline === c.parent);
-    return to > from && chain.parts.slice(from, to + 1).every((part) => part.op === "&&");
-  }
-  return false;
-}
-
-/**
- * Whether a `set` still holds for `leaf`: it was not run in a subshell, nor behind `&&` or `||`,
- * unless the same `&&` chain leads from it to the check.
- */
-function reaches(setter: Leaf, leaf: Leaf, lists: Set<List>): boolean {
-  for (let c: Command | null = setter; c; c = groupAround(c)) {
-    const andOr = c.parent.parent;
-    if (andOr.parts[0]!.pipeline !== c.parent) return c === setter && guards(setter, leaf);
-    if (lists.has(andOr.parent)) return true;
-    if (andOr.parent.parent?.type === "(") return false;
-  }
-  return true;
-}
-
-/** Shell options switched on by the commands before `leaf`. */
-function optionsBefore(leaves: Leaf[], leaf: Leaf): ShellOptions {
-  const options: ShellOptions = { pipefail: false, errexit: false };
-  let lists: Set<List> | undefined;
-  for (const setter of leaves) {
-    if (setter.order >= leaf.order) break;
-    if (!/^(?:set|setopt|unsetopt)\s/.test(setter.text)) continue;
-    lists ??= enclosingLists(leaf);
-    if (!reaches(setter, leaf, lists)) continue;
-    const [head, ...args] = shellWords(setter.text);
-    if (head !== "set") {
-      for (const a of args) {
-        const name = a.toLowerCase().replace(/_/g, "");
-        if (name === "pipefail" || name === "errexit") options[name] = head === "setopt";
-      }
-      continue;
-    }
-    for (let i = 0; i < args.length; i++) {
-      const m = /^([-+])([A-Za-z]+)$/.exec(args[i]!);
-      if (!m) continue;
-      const on = m[1] === "-";
-      if (m[2]!.includes("e")) options.errexit = on;
-      if (m[2]!.includes("o")) {
-        const name = args[++i];
-        if (name === "pipefail" || name === "errexit") options[name] = on;
-      }
-    }
-  }
-  return options;
 }
 
 const ASSIGNS = /^(?:(?:local|export|declare|typeset|readonly)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=/;
@@ -210,7 +149,9 @@ function saysSomething(command: Command): boolean {
 /** Leaving the shell early still only leaves the innermost subshell or pipeline stage. */
 function enclosingSubshell(command: Command): Group | null {
   let group = groupAround(command);
-  while (group && group.type !== "(" && group.parent.commands.length === 1) group = groupAround(group);
+  while (group && group.type !== "(" && group.type !== "$(" && group.parent.commands.length === 1) {
+    group = groupAround(group);
+  }
   return group;
 }
 
@@ -267,25 +208,37 @@ function hidden(type: MaskType, by: string, use: StatusUse | undefined): Fate {
   return { mask: { type, by }, printed: true, ...(use.echoes && { echoes: use.echoes }) };
 }
 
+/** An empty standalone substitution leaves its own exit status as the stage's status. */
+function emptySubstitution(group: Group, leaf: Leaf): boolean {
+  const items = group.lists[0]?.items;
+  const parts = items?.[0]?.andOr.parts;
+  const commands = parts?.[0]?.pipeline.commands;
+  if (items?.length !== 1 || items[0]!.sep === "&" || parts?.length !== 1 ||
+      commands?.length !== 1 || commands[0] !== leaf) return false;
+  const { redirects } = readShellCommand(leaf.text);
+  const redirect = redirects[0];
+  return redirects.length === 1 && redirect?.target === "/dev/null" &&
+    (redirect.fd === "" || redirect.fd === "1") && /^(?:>|>>|>\|)$/.test(redirect.op);
+}
+
 /** Follow a failing `leaf` outwards and report the first construct that swallows its status. */
-function follow(leaves: Leaf[], leaf: Leaf): Fate {
-  let options = optionsBefore(leaves, leaf);
+function follow(leaves: Leaf[], leaf: Leaf, optionsAt: ReturnType<typeof pipelineOptions>): Fate {
   let node: Command | null = leaf;
-  /** Continue from `exit $rc`, which now carries the status. */
-  const leaveFrom = (exit: Leaf): Group | null => {
-    options = optionsBefore(leaves, exit);
-    return enclosingSubshell(exit);
-  };
 
   climb: while (node) {
     const pipeline: Pipeline = node.parent;
+    const options = optionsAt.get(pipeline) ?? DEFAULT_OPTIONS;
     const stage = pipeline.commands.indexOf(node);
     const next = pipeline.commands[stage + 1];
+    if (next && node.kind === "group" && node.type === "$(" && !emptySubstitution(node, leaf)) {
+      // The outer stage executes the substituted words, which can have a different status.
+      return { ...hidden("pipe", commandWord(next), undefined), stage: node };
+    }
     if (next && !options.pipefail) {
       const use = statusUse(leaves, nextPipeline(pipeline), { stage, dollar: false });
       if (use?.how === "tested") return SEEN;
       if (use?.how === "exit") {
-        node = leaveFrom(use.leaf);
+        node = enclosingSubshell(use.leaf);
         continue;
       }
       return { ...hidden("pipe", commandWord(next), use), stage: node };
@@ -304,7 +257,7 @@ function follow(leaves: Leaf[], leaf: Leaf): Fate {
       const use = statusUse(leaves, fallback, { stage, dollar: true });
       if (use?.how === "tested") return SEEN;
       if (use?.how === "exit") {
-        node = leaveFrom(use.leaf);
+        node = enclosingSubshell(use.leaf);
         continue climb;
       }
       const first = fallback.commands[0]!;
@@ -315,7 +268,7 @@ function follow(leaves: Leaf[], leaf: Leaf): Fate {
     const index = list.items.findIndex((item) => item.andOr === andOr);
     if (list.items[index]!.sep === "&") {
       const wait = waitFor(list, index);
-      const fate = wait && follow(leaves, wait);
+      const fate = wait && follow(leaves, wait, optionsAt);
       if (fate?.mask === null) return SEEN;
       return hidden("background", "&", fate?.printed ? { how: "printed" } : undefined);
     }
@@ -332,7 +285,7 @@ function follow(leaves: Leaf[], leaf: Leaf): Fate {
       const use = statusUse(leaves, list.items[index + 1]!.andOr.parts[0]!.pipeline, { stage, dollar: true });
       if (use?.how === "tested") return SEEN;
       if (use?.how === "exit") {
-        node = leaveFrom(use.leaf);
+        node = enclosingSubshell(use.leaf);
         continue;
       }
       return hidden("sequence", commandWord(later), use);
@@ -351,13 +304,15 @@ export interface TracedRun {
 
 /** The check runs of a command with their place in its syntax tree. */
 export function traceRuns(command: string): { leaves: Leaf[]; traced: TracedRun[] } {
-  const { leaves } = parseTree(splitCommand(command));
+  const tree = parseTree(splitCommand(command));
+  const { leaves } = tree;
+  const optionsAt = pipelineOptions(tree);
   const optedOut = OPT_OUT.test(command) && commentsOf(command).some((c) => OPT_OUT.test(c));
   const traced: TracedRun[] = [];
   for (const leaf of leaves) {
     const found = leaf.skip ? undefined : classifySegment(leaf.text);
     if (!found) continue;
-    const { mask, printed, echoes, stage } = follow(leaves, leaf);
+    const { mask, printed, echoes, stage } = follow(leaves, leaf, optionsAt);
     const run: CheckRun = {
       kind: found.kind,
       tool: found.tool,

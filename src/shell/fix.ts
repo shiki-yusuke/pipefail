@@ -99,6 +99,7 @@ function withLog(original: string): string | undefined {
   let limit = Number.POSITIVE_INFINITY;
   const lastFirst = [...stages].sort((a, b) => b[1].start - a[1].start);
   for (const [{ commands }, stage] of lastFirst) {
+    if (stage.kind === "group" && stage.type === "$(") return undefined; // the substituted words become a command
     const reader = commands[commands.indexOf(stage) + 1]!;
     const start = commands[0]!.start;
     const end = commands.at(-1)!.end;
