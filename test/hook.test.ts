@@ -66,6 +66,15 @@ describe("pre-tool-use", () => {
     expect((await pre(fix)).out).toBe("");
   });
 
+  test("denies without a rewrite when joining lines makes options doubtful", async () => {
+    const { code, out } = await pre("[[ -n s\\\net ]]; npm test | head -1");
+    expect(code).toBe(0);
+    const decision = JSON.parse(out).hookSpecificOutput;
+    expect(decision.permissionDecision).toBe("deny");
+    expect(decision.permissionDecisionReason).toContain("Write the output to a file");
+    expect(decision.permissionDecisionReason).not.toContain("Run this instead");
+  });
+
   test("gives up on a very long command", async () => {
     const padded = (length: number) => "npm test | tail -3 ".padEnd(length, "x");
     expect((await pre(padded(16_384))).out).not.toBe("");

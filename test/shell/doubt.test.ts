@@ -1,13 +1,31 @@
 import { expect, test } from "vitest";
-import { analyzeCommand, traceRuns } from "../../src/shell/analyze.js";
+import { analyzeCommand, doubtedKinds, traceRuns } from "../../src/shell/analyze.js";
 import { hasDoubtfulOptions } from "../../src/shell/doubt.js";
 import { suggestFix } from "../../src/shell/fix.js";
 import { splitCommand } from "../../src/shell/split.js";
 import { parseTree } from "../../src/shell/tree.js";
 
-const doubtful = (command: string): boolean => hasDoubtfulOptions(parseTree(splitCommand(command)));
+const doubtful = (command: string): boolean => hasDoubtfulOptions(parseTree(splitCommand(command)), command);
 
 test.each([
+  ...[0xa0, 0x3000, 0x0d, 0x0b, 0x0c].map((code) => `set${String.fromCharCode(code)}-o pipefail; npm test | tail`),
+  "set x -o pipefail; npm test | tail",
+  "set -o pipefail x; npm test | tail",
+  "set pipefail; npm test | tail",
+  "set -e x; npm test | tail",
+  "set -o nopipefail; npm test | tail",
+  "set -o pipefail; set -o nopipefail; npm test | tail",
+  "true && set -o nopipefail; npm test | tail",
+  "set -o noerrexit; npm test | tail",
+  "set -o nonesuch; npm test | tail",
+  "set -o bad -o pipefail; npm test | tail",
+  "set +opipefail; npm test | tail",
+  "set -o pipefail; set +opipefail; npm test | tail",
+  "set -opipefail; npm test | tail",
+  "set -eZ; npm test | tail",
+  `set -o pipefail${String.fromCharCode(0xa0)}; npm test | tail`,
+  `set -o pipefail${String.fromCharCode(0x0d)}\nnpm test | tail`,
+  `set -o pipefail; npm test${String.fromCharCode(0x3000)}| tail`,
   "true && set -o pipefail | cat && npm test | tail",
   "opts() { set -o pipefail; }; npm test | tail",
   "if false; then set -o pipefail; fi\nnpm test | tail",
@@ -75,6 +93,24 @@ test.each([
   expect(suggestFix(command, runs)).toBeUndefined();
 });
 
+test.each([
+  ["set -o pipefail", null],
+  ["set -euo pipefail", null],
+  ["set -eo pipefail", null],
+  ["set -e -o pipefail", null],
+  ["set -o errexit -o nounset -o pipefail", null],
+  ["set -o noclobber -o noglob -o pipefail", null],
+  ["set -eu", { type: "pipe", by: "tail" }],
+  ["set -e", { type: "pipe", by: "tail" }],
+  [" \tset\t-o \tpipefail\t ", null],
+])("keeps main's piped check verdict after %j", (setting, mask) => {
+  const command = `${setting}; npm test | tail`;
+  expect(doubtful(command)).toBe(false);
+  expect(analyzeCommand(command)).toEqual([
+    { kind: "test", tool: "npm test", segment: "npm test", mask, exitPrinted: false },
+  ]);
+});
+
 // The archived analyzer table and the comparison fixture also pin these verdicts.
 test.each([
   "set +o pipefail; npm test | tail",
@@ -133,4 +169,12 @@ test("keeps main's verdict when a trap body contains no option candidate", () =>
   const command = "set -o pipefail; trap 'echo done' EXIT; npm test | tail";
   expect(doubtful(command)).toBe(false);
   expect(analyzeCommand(command).map((run) => run.mask)).toEqual([null]);
+});
+
+test("returns each attempted check kind once, only for doubtful commands", () => {
+  const command = "(set -e; npm test; npm run lint; npm test); f() { npm run build; }";
+  expect(analyzeCommand(command)).toEqual([]);
+  expect(doubtedKinds(command)).toEqual(["test", "lint"]);
+  expect(doubtedKinds("npm test | tail")).toEqual([]);
+  expect(doubtedKinds("npm config set a b")).toEqual([]);
 });

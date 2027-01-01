@@ -338,6 +338,13 @@ describe("suggestFix", () => {
   ])("offers no rewrite: %s", (c) => {
     expect(fix(c)).toBeUndefined();
   });
+
+  test("offers no rewrite when joining lines makes options doubtful", () => {
+    const command = "[[ -n s\\\net ]]; npm test | head -1";
+    const runs = analyzeCommand(command);
+    expect(runs.map(isLost)).toEqual([true]);
+    expect(suggestFix(command, runs)).toBeUndefined();
+  });
 });
 
 test("a timed group is still a group", () => {

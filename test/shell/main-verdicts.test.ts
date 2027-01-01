@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
-import { analyzeCommand, type CheckRun } from "../../src/shell/analyze.js";
+import { analyzeCommand, isLost, type CheckRun } from "../../src/shell/analyze.js";
 import { hasDoubtfulOptions } from "../../src/shell/doubt.js";
+import { suggestFix } from "../../src/shell/fix.js";
 import { splitCommand } from "../../src/shell/split.js";
 import { parseTree } from "../../src/shell/tree.js";
 
@@ -21,6 +22,14 @@ test.each(cases)(`${fixture.commit.slice(0, 7)} verdict or no runs: $label`, ({ 
     ...run,
     ...(statusEcho === undefined ? {} : { statusEcho: statusEcho.map(({ source, flags }) => new RegExp(source, flags)) }),
   }));
-  const doubtful = hasDoubtfulOptions(parseTree(splitCommand(command)));
-  expect(analyzeCommand(command)).toStrictEqual(doubtful ? [] : expected);
+  const doubtful = hasDoubtfulOptions(parseTree(splitCommand(command)), command);
+  const runs = analyzeCommand(command);
+  expect(runs).toStrictEqual(doubtful ? [] : expected);
+
+  const fix = suggestFix(command, runs);
+  if (fix !== undefined) {
+    const rewritten = analyzeCommand(fix);
+    expect(rewritten.length).toBeGreaterThan(0);
+    expect(rewritten.some(isLost)).toBe(false);
+  }
 });

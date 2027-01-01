@@ -12,6 +12,7 @@
   copy if publishing its replacement fails.
 - The scan trusts background notices only at the start of the first or last non-blank line of a tool result.
 - Commands with shell option settings that pipefail cannot place are skipped by the analysis.
+- Rewrite suggestions require the rewritten command to contain at least one recognised check run.
 
 ## 0.1.0
 
