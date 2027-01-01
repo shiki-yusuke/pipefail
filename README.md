@@ -1,6 +1,16 @@
 # pipefail
 
-Find out how often your coding agent ran the tests and lost the exit code, and stop it.
+**`npm test | tail` exits 0 even when the tests fail.** Find out how often your coding agent
+did that, and stop it.
+
+```
+npx pipefail demo   # see the report on bundled synthetic data
+npx pipefail        # scan your own last 30 days of Claude Code, locally
+```
+
+![64% of my coding agent's test, lint and build runs lost their exit code](assets/card.svg)
+
+<sub>One person, one machine, 30 days. [How this was counted](#what-it-found-on-my-machine).</sub>
 
 Agents like to run checks as `npm test 2>&1 | tail -20`. The exit status of a pipeline is the
 status of its last command, so this exits 0 even when the tests fail. The harness reports
@@ -35,8 +45,6 @@ The numbers above come from the synthetic transcripts bundled with the package.
 ## What it found on my machine
 
 Thirty days of my own Claude Code sessions: 94 sessions, 7,214 shell commands, 1,138 check runs.
-
-![64% of my coding agent's test, lint and build runs lost their exit code](assets/card.svg)
 
 | | runs | share |
 |---|---:|---:|
