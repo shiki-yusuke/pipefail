@@ -41,6 +41,10 @@ test.each([
   "trap 'exit 0' EXIT; npm test | tail",
   "npm test | exec cat",
   "npm test | tail & true || wait $!",
+  // pipefail does not recognise the first check in these two.
+  "/bin/sh -c 'python3 -B -m unittest missing_test'; node --test /dev/null | tail",
+  "python3 -B -munittest missing_test | tail && node --test /dev/null | head",
+  "node --test /dev/null | sort -c",
 ])("denies without a rewrite: %s", async (command) => {
   const runs = analyzer.analyzeCommand(command);
   expect(runs.some(analyzer.isLost)).toBe(true);
@@ -72,12 +76,12 @@ test.each([
   ["word", "npm test | tail \\;#x; exit 0"],
   ["word", "npm test | tail \\&#x; exit 0"],
   ["word", "npm test | cat [[ # '\necho OK # ' ]]"],
-  // Bash can turn these into `python3 -m unittest`, a check outside the last chain.
-  ["word", "python3 -m {unittest,x}; npm test | tail"],
-  ["word", "python3 -m unittes?; npm test | tail"],
-  ["word", 'python3 -m "unit\\\ntest"; npm test | tail'],
-  ["word", "python3 -m unit${TMPDIR}test; npm test | tail"],
-  ["word", 'python3 -m "unit$TMPDIR"test; npm test | tail'],
+  // Bash can turn these into `python3 -m unittest`, a check that pipefail does not recognise here.
+  ["word", "python3 -m {unittest,x} && npm test | tail"],
+  ["word", "python3 -m unittes? && npm test | tail"],
+  ["word", 'python3 -m "unit\\\ntest" && npm test | tail'],
+  ["word", "python3 -m unit${TMPDIR}test && npm test | tail"],
+  ["word", 'python3 -m "unit$TMPDIR"test && npm test | tail'],
   ["redirection", "cat <<EOF > f\nx\nEOF\nnpm test | tail"],
   ["redirection", "echo ok <<< ok; npm test | tail"],
   ["redirection", "echo ok >| log; npm test | tail"],
@@ -86,12 +90,23 @@ test.each([
   ["name", '"npm" test | tail'],
   ["name", "n\\pm test | tail"],
   ["name", "{exec,/bin/echo} ok; npm test | tail"],
-  ["name", '"./my app/setup"; npm test | tail'],
+  ["name", '"./my app/setup" && npm test | tail'],
   ["program", "exec npm test | head"],
   ["program", "time npm test | tail"],
   ["program", "source x; npm test | tail"],
   ["program", "set -e; npm test | tail"],
+  ["program before the last chain", "git status; npm test | tail"],
+  ["program before the last chain", "./setup.sh\nnpm test | tail"],
+  ["pipe before the last chain", "echo x | grep x; npm test | tail"],
+  ["pipe", "npm test | tail && git log | head"],
+  ["pipe", "echo x | grep x && npm test | tail"],
   ["filter", "npm test | head | acme-filter"],
+  ["filter", "npm test | sort -C"],
+  ["filter", "npm test | sort -cu"],
+  ["filter", "npm test | LC_ALL=C /usr/bin/sort -u '-rc'"],
+  ["filter", "npm test | sort --check"],
+  ["filter", "npm test | sort --check=quiet"],
+  ["filter", "npm test | sort --ch"],
 ])("rejects a disallowed %s: %s", (_rule, command) => {
   const runs = analyzer.analyzeCommand(command);
   expect(runs.some((run) => analyzer.isLost(run) && run.mask?.type === "pipe")).toBe(true);
@@ -111,7 +126,12 @@ test.each([
   "pwd\nnpm test | tail",
   "# before the check\nnpm test | head # after the check",
   'cd "my app" && npm test | tail',
-  "./node_modules/.bin/vitest run | tail",
+  "cd app && npm test 2>&1 | tail -20",
+  "CI=1 npx vitest run | tail -5",
+  "./node_modules/.bin/vitest run | tail -5",
+  "npm test | tail -20",
+  "npm test | sort -u | tail",
+  "./setup.sh && git status && npm test | tail",
   "npm test | tail && git push",
   "npm test | tail;",
   "npm test | tail\n",

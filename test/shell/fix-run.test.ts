@@ -62,7 +62,6 @@ const synthetic = [
   "npm test \\\n  2>&1 | \\\n  head",
   "npm test |\n  tail",
   "npm test | tail;",
-  "ps | grep x; npm test | head",
 ];
 
 const fakeCheck = `#!/bin/sh
