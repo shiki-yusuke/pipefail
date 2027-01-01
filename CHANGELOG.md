@@ -28,3 +28,4 @@ First release.
 - Rewrite suggestions are limited to simple commands.
 - Rewrite suggestions pipe only recognised checks, allow only `cd`, `echo` and `pwd` before the last
   `&&` chain, and reject `sort -c`.
+- The build removes `dist` first, so a file left by an older build cannot end up in the package.
