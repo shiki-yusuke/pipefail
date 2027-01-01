@@ -176,22 +176,23 @@ npm test & pid=$!; wait $pid     # keeps it
 
 - Shell parsing is heuristic. When in doubt, a run is not counted or not called lost.
 - Not analysed: the bodies of `bash -c '...'`, `$(...)`, functions and `case` branches; a check used as
-  a condition (`if npm test; then`, `! npm test`); and scripts of your own that only have "test"
-  somewhere in their name.
+  a condition (`if npm test; then`, `! npm test`); and scripts of your own. The exception is a file
+  in `scripts/`, `bin/` or `tools/` that has `test`, `lint`, `typecheck` or `build` as a word of its
+  name: `scripts/generate-test-data.sh` counts as a test run.
 - `set -e` is taken to protect everything after it, although a shell ignores a failure on the left of
   `&&`: `set -e; npm test && echo ok; echo done` counts as seen.
 - pipefail skips commands with option settings it cannot place. This includes settings inside a group,
   subshell, function, `if` or loop, in a pipeline or background job, behind `eval` or `command`, or
-  inside quotes. It also includes `set`, `setopt` and `unsetopt` with nonliteral arguments and all
+  inside quotes. It also includes `set`, `setopt` and `unsetopt` with nonliteral arguments, and
   `shopt` and `emulate` commands. For `set`, pipefail accepts only the flag letters that Bash's
-  `set` knows and, right after a flag ending in `o`, the option names that Bash's `set -o` knows.
+  `set` knows and, after each flag ending in `o`, one option name that Bash's `set -o` knows.
   That leaves out zsh spellings such as `set -o nopipefail` and `set +opipefail`, and names Bash
   would reject. A `set` with a `+` argument or an `unsetopt` must be at the start of its `&&` or
   `||` chain. A command that holds one of these words and any whitespace other than space, tab and
   newline, such as a no-break space or a carriage return, is skipped too. Checks in skipped
   commands go uncounted and the guard lets them run. A command that merely has `set` as an
   argument, such as `npm config set`, is treated the same way.
-- A setting whose command name is put together with quotes or escapes, as in `s"et" +o pipefail`,
+- A setting whose command name is put together with quotes, as in `s"et" +o pipefail`,
   is not recognised as a setting at all.
 - A top-level `set -o pipefail` after `&&` protects a later check only within the same `&&` chain.
   A piped check in a separate statement still counts as lost, as in
@@ -205,17 +206,28 @@ npm test & pid=$!; wait $pid     # keeps it
   pipefail does not judge intent.
 - Only a fixed list of output formats is understood. Everything else, including most build output,
   is reported as "no recognised result in the output".
-- `npm test; : "$?"` counts as printed because pipefail treats the reference to `$?` as evidence that
-  the exit code was printed.
+- Some things are taken on trust, by the scan and by the guard when it checks the rewrite it
+  suggests. A loop is read as one run, although a loop returns the status of its last iteration.
+  After `||`, an `exit` with an argument pipefail cannot read, such as `exit "$rc"`, and an `echo`
+  with any text count as passing the failure on. A reference to `$?` right after a check counts as
+  printing or handling its exit code, as in `npm test; : "$?"` and
+  `npm test; if [ $? -eq 0 ]; then echo OK; fi`. An `EXIT` trap that replaces the status, an `exec`
+  that never returns to the rest of the command, and a `wait` that is never reached go unnoticed.
+  In these cases a run can count as seen or printed, and the guard can suggest or let through a
+  command that still exits 0.
 - pipefail recognises background notices with specific wording only at the start of the first or last
   non-blank line of a tool result.
 - A command that the harness ran in the background leaves no output in the transcript, or only what
   it printed before a timeout moved it there. If such a command prints the exit code, pipefail takes
   that on trust and counts the run as printed. A failure summary in the partial output counts as
   "failed, but the command exited 0", although the final exit code is not known yet.
+- A check that the harness itself runs in the background (`run_in_background`) counts as seen once
+  the harness answers with the job ID. pipefail does not check that the agent read the result.
+- When a session is resumed while a command is still running, the result lands in the new file and
+  the run is counted as having no result.
 - Whether the agent "said the checks passed" is matched on English and Japanese phrases. A claim that
   is followed by another run of the same kind of check is not counted.
-- Commands over 65,536 characters are not analysed; the report says how many. The hooks let commands
+- The scan does not analyse commands over 65,536 characters; the report says how many. The hooks let commands
   over 16,384 characters run. Both limits count UTF-16 code units, so an emoji counts as two.
 - `hook uninstall` checks `PreToolUse` and `PostToolUse` hook commands for the scope's vendored
   `pipefail/dist/cli.js` path. For `--project` and `--local`, it also checks for

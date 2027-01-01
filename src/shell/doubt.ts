@@ -23,8 +23,12 @@ function isPlain(leaf: Leaf, background: Set<AndOr>): boolean {
   const first = chain.parts[0]?.pipeline === pipeline;
   const [head, ...args] = leaf.text.replace(/^[ \t]+|[ \t]+$/g, "").split(/[ \t]+/);
   if (head === "set") {
-    return args.every((arg, i) => SET_FLAG.test(arg) || (SET_NAMES.has(arg) && TAKES_NAME.test(args[i - 1] ?? ""))) &&
-      (first || args.every((arg) => !arg.startsWith("+")));
+    // A flag ending in `o` takes the next argument as its name, so each needs one, and a name needs such a flag.
+    const placed = (arg: string, i: number): boolean =>
+      SET_FLAG.test(arg)
+        ? !TAKES_NAME.test(arg) || SET_NAMES.has(args[i + 1] ?? "")
+        : SET_NAMES.has(arg) && TAKES_NAME.test(args[i - 1] ?? "");
+    return args.every(placed) && (first || args.every((arg) => !arg.startsWith("+")));
   }
   if (head !== "setopt" && head !== "unsetopt") return false;
   return (head === "setopt" || first) && args.length > 0 &&
