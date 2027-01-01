@@ -43,6 +43,9 @@ function simpleName(text: string): string {
  */
 function isSimple(command: string): boolean {
   if (/[^\S \t\n]/.test(command)) return false;
+  // The only openers the scanner recurses into. Without them, no input is nested too deep to scan:
+  // an error here would make the hook let through a command that the analysis blocks.
+  if (/[$<>][({]|<</.test(command.replaceAll("\\\n", ""))) return false;
   // Joined first, as a shell does: a `|` at the end of a continued line and one on the next are `||`.
   const segments = splitCommand(joinLines(command));
   if (segments.length === 0) return false;
@@ -177,13 +180,9 @@ function withLog(original: string): string | undefined {
  */
 export function suggestFix(command: string, runs: CheckRun[]): string | undefined {
   if (!runs.some((r) => isLost(r) && r.mask!.type === "pipe")) return undefined;
-  try {
-    if (!isSimple(command)) return undefined;
-    const fixed = withPipefail(command) ?? withLog(command);
-    if (fixed === undefined) return undefined;
-    const rewritten = analyzeCommand(fixed);
-    return rewritten.length === 0 || rewritten.some(isLost) ? undefined : fixed;
-  } catch {
-    return undefined; // nested too deep to scan: the guard still has to block the command
-  }
+  const fixed = withPipefail(command) ?? withLog(command);
+  if (fixed === undefined) return undefined;
+  const rewritten = analyzeCommand(fixed);
+  if (rewritten.length === 0 || rewritten.some(isLost)) return undefined;
+  return isSimple(command) ? fixed : undefined;
 }

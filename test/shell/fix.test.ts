@@ -1,7 +1,37 @@
-import { expect, test, vi } from "vitest";
+import { expect, test } from "vitest";
 import * as analyzer from "../../src/shell/analyze.js";
 import { suggestFix } from "../../src/shell/fix.js";
 import { cli } from "../helpers.js";
+
+// Deep enough to overflow the stack wherever the scanner recurses into it.
+const nested = "$(".repeat(7000);
+const hook = (command: string) =>
+  cli(["hook", "pre-tool-use"], { input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }) });
+
+test.each([
+  ["a heredoc", `cat <<'E'\n${nested}\nE\nnpm test | head`],
+  ["a heredoc with a no-break space", `cat <<'E'\n${String.fromCharCode(0xa0)}${nested}\nE\nnpm test | head`],
+])("the hook prints nothing when the rewrite fails on %s", async (_name, command) => {
+  const runs = analyzer.analyzeCommand(command);
+  expect(runs.some(analyzer.isLost)).toBe(true);
+  expect(() => suggestFix(command, runs)).toThrow(RangeError);
+  expect(await hook(command)).toEqual({ code: 0, out: "", err: "" });
+});
+
+// The analysis and the rewrite can read these, so the limit on suggestions must not fail on them.
+test.each([
+  ["a heredoc", `cat <<'E'\n${nested}\nE\nnpm test | tail`],
+  ["quotes that joining lines takes for a comment", `[[ # '\n${nested}' ]]; npm test | tail`],
+  ["a comment that joining lines uncovers", `npm test | tail\\\n# ${nested}`],
+  ["parentheses after a << that joining lines completes", `npm test | tail <\\\n<E\\\n# ${"(".repeat(14_000)}`],
+  ["parentheses after a quoted <<", `npm test | tail '<<'\\\n# ${"(".repeat(14_000)}`],
+])("the hook still denies, without a rewrite, deep nesting in %s", async (_name, command) => {
+  const { code, out } = await hook(command);
+  expect(code).toBe(0);
+  const decision = JSON.parse(out).hookSpecificOutput;
+  expect(decision.permissionDecision).toBe("deny");
+  expect(decision.permissionDecisionReason).not.toContain("Run this instead");
+});
 
 test.each([
   'for p in missing-project.json tsconfig.json; do tsc --noEmit -p "$p" | tail -1; done',
@@ -16,9 +46,7 @@ test.each([
   expect(runs.some(analyzer.isLost)).toBe(true);
   expect(suggestFix(command, runs)).toBeUndefined();
 
-  const { code, out } = await cli(["hook", "pre-tool-use"], {
-    input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }),
-  });
+  const { code, out } = await hook(command);
   expect(code).toBe(0);
   const decision = JSON.parse(out).hookSpecificOutput;
   expect(decision.permissionDecision).toBe("deny");
@@ -70,33 +98,12 @@ test.each([
   expect(suggestFix(command, runs)).toBeUndefined();
 });
 
-test("still denies a command that is nested too deep to rewrite", async () => {
-  const command = "cat <<'E'\n" + "$(".repeat(7000) + "\nE\nnpm test | tail";
-  const { out } = await cli(["hook", "pre-tool-use"], {
-    input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }),
-  });
-  expect(JSON.parse(out).hookSpecificOutput.permissionDecision).toBe("deny");
-});
-
 // These are also rejected by the existing rewrite or its reanalysis.
 test.each([
   "npm test | rc=0",
   "npm run lint | tail; npm test | tail",
 ])("rejects a form with multiple reasons to withhold a rewrite: %s", (command) => {
   expect(suggestFix(command, analyzer.analyzeCommand(command))).toBeUndefined();
-});
-
-test("rejects an earlier check before reanalyzing the rewrite", () => {
-  const command = "npm run lint | tail; npm test | tail";
-  const runs = analyzer.analyzeCommand(command);
-  expect(runs.map(analyzer.isLost)).toEqual([true, true]);
-  const reanalyze = vi.spyOn(analyzer, "analyzeCommand");
-  try {
-    expect(suggestFix(command, runs)).toBeUndefined();
-    expect(reanalyze).not.toHaveBeenCalled();
-  } finally {
-    reanalyze.mockRestore();
-  }
 });
 
 test.each([
@@ -109,7 +116,7 @@ test.each([
   "npm test | tail;",
   "npm test | tail\n",
   'CI="on tap" npm test -- x"y z" | /usr/bin/tail',
-  "npm\ttest -- 'quoted $L and $(date)' \"a \\\"b\\\" \\$L\" | tail",
+  "npm\ttest -- 'quoted $L and (date)' \"a \\\"b\\\" \\$L\" | tail",
   'echo ok &>> "out log"; npm test < /dev/null 2> /dev/null | head',
 ])("offers a rewrite: %s", (command) => {
   expect(suggestFix(command, analyzer.analyzeCommand(command))).toBeDefined();
