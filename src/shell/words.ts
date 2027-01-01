@@ -20,16 +20,20 @@ interface Redirect {
 }
 
 /** Read the words and redirections of a simple command without performing expansions. */
-export function readShellCommand(text: string): { words: string[]; redirects: Redirect[] } {
+export function readShellCommand(text: string): { words: string[]; rawWords: string[]; redirects: Redirect[] } {
   const words: string[] = [];
+  const rawWords: string[] = [];
   const redirects: Redirect[] = [];
   let word = "";
   let start = -1;
   let redirectTo: Redirect | undefined;
-  const end = (): void => {
+  const end = (at: number): void => {
     if (start === -1) return;
     if (redirectTo) redirectTo.target = word;
-    else words.push(word);
+    else {
+      words.push(word);
+      rawWords.push(text.slice(start, at));
+    }
     word = "";
     start = -1;
     redirectTo = undefined;
@@ -37,7 +41,7 @@ export function readShellCommand(text: string): { words: string[]; redirects: Re
   for (let i = 0; i < text.length; ) {
     const c = text[i]!;
     if (/\s/.test(c)) {
-      end();
+      end(i);
       i++;
       continue;
     }
@@ -48,8 +52,9 @@ export function readShellCommand(text: string): { words: string[]; redirects: Re
       continue;
     }
     if (c === "(" || c === ")") {
-      end();
+      end(i);
       words.push(c);
+      rawWords.push(c);
       i++;
       continue;
     }
@@ -61,7 +66,7 @@ export function readShellCommand(text: string): { words: string[]; redirects: Re
         word = "";
         start = -1;
       }
-      end();
+      end(i);
       redirectTo = { op: redirect[0], fd };
       redirects.push(redirectTo);
       i += redirect[0].length;
@@ -77,8 +82,8 @@ export function readShellCommand(text: string): { words: string[]; redirects: Re
       i++;
     }
   }
-  end();
-  return { words, redirects };
+  end(text.length);
+  return { words, rawWords, redirects };
 }
 
 /** Command words with quotes removed and unquoted parentheses as words of their own. */

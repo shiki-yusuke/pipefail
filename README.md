@@ -93,6 +93,9 @@ the change without making it, and `npx pipefail hook uninstall` to remove it.
 
 The settings file is written back as two-space JSON, so its formatting can change. What it held before
 the latest install is kept in `settings.json.pipefail-backup`.
+Install and uninstall share a `pipefail.lock` in the settings directory. If publishing a backup
+fails, the command reports where it saved the previous settings and retries publication on the
+next install or uninstall when the copy is in `<settings>.pipefail-backup.pending`.
 The installer can overwrite a settings save made by another program in the final instant before replacement, and it can write outside the project if another program swaps directories while it runs.
 
 - **guard** (default) blocks a command that hides the exit code of a check, and tells the agent
@@ -172,6 +175,12 @@ npm test & pid=$!; wait $pid     # keeps it
 ## Limits
 
 - Shell parsing is heuristic. When in doubt, a run is not counted or not called lost.
+- The report and guard ignore paths with unreadable option settings, such as settings made through
+  `eval`, options built from variables, `emulate`, or `command set`. A check can lose its exit code
+  and trigger the guard if a path reaches its pipeline with `pipefail` off, as when only one branch
+  of an `if` runs `set -o pipefail`.
+- Option settings inside sourced files are invisible to the analysis.
+- `setopt` is interpreted as a zsh command.
 - Not analysed: the bodies of `bash -c '...'`, `$(...)`, functions and `case` branches; a check used as
   a condition (`if npm test; then`, `! npm test`); and scripts of your own that only have "test"
   somewhere in their name.

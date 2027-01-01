@@ -3,9 +3,18 @@
 ## Unreleased
 
 - Hook installation and removal refuse settings links that resolve inside the directory holding the
-  vendored copy, including links from either of the shared project and local settings files.
+  vendored copy or pass through it, including links from either of the shared project and local
+  settings files. Links through backup and lock paths are also refused.
+- Install and uninstall take an exclusive lock in the settings directory. If publishing the backup
+  fails, the previous settings are kept and the command reports their location. A pending backup is
+  published on the next install or uninstall for that settings file.
+- The installer detects permission changes made while it runs and restores the previous vendored
+  copy if publishing its replacement fails.
 - Shell analysis reads combined `set` flags and follows option changes through function calls and
-  conditional branches when determining whether a pipeline preserves a check's exit code.
+  conditional branches. A path with a known disabled option can hide a check's exit code and
+  trigger the guard, including when only one branch enables `pipefail`. The report and guard
+  ignore paths with unreadable settings from `eval`, variable-built options, `emulate`, or
+  `command set`.
 
 ## 0.1.0
 

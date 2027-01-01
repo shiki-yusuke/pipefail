@@ -1,5 +1,5 @@
 import { type CheckKind, classifySegment } from "./classify.js";
-import { DEFAULT_OPTIONS, pipelineOptions } from "./options.js";
+import { OPAQUE_OPTIONS, Option, pipelineOptions } from "./options.js";
 import { expandableText } from "./scanner.js";
 import { commentsOf, splitCommand } from "./split.js";
 import { type StatusSource, echoPatterns, isDiscarded, readsStatus } from "./status.js";
@@ -227,14 +227,14 @@ function follow(leaves: Leaf[], leaf: Leaf, optionsAt: ReturnType<typeof pipelin
 
   climb: while (node) {
     const pipeline: Pipeline = node.parent;
-    const options = optionsAt.get(pipeline) ?? DEFAULT_OPTIONS;
+    const options = optionsAt.before.get(pipeline) ?? OPAQUE_OPTIONS;
     const stage = pipeline.commands.indexOf(node);
     const next = pipeline.commands[stage + 1];
     if (next && node.kind === "group" && node.type === "$(" && !emptySubstitution(node, leaf)) {
       // The outer stage executes the substituted words, which can have a different status.
       return { ...hidden("pipe", commandWord(next), undefined), stage: node };
     }
-    if (next && !options.pipefail) {
+    if (next && (options.pipefail & Option.Off)) {
       const use = statusUse(leaves, nextPipeline(pipeline), { stage, dollar: false });
       if (use?.how === "tested") return SEEN;
       if (use?.how === "exit") {
@@ -277,7 +277,8 @@ function follow(leaves: Leaf[], leaf: Leaf, optionsAt: ReturnType<typeof pipelin
       .map((item) => item.andOr.parts[0]!.pipeline.commands[0]!)
       .find((c) => !(c.kind === "group" && c.type === "func"));
     if (later) {
-      if (options.errexit) {
+      const errexit = (optionsAt.onFailure.get(pipeline) ?? options).errexit;
+      if (!(errexit & Option.Off)) {
         node = enclosingSubshell(node);
         continue;
       }

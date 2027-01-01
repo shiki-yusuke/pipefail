@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import {
   chmodSync, closeSync, cpSync, existsSync, fchmodSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
-  realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, sep } from "node:path";
 
 export type Scope = "global" | "project" | "local";
 export type Mode = "guard" | "warn";
@@ -25,6 +25,12 @@ export interface Outcome {
 const EVENTS = { guard: "PreToolUse", warn: "PostToolUse" } as const;
 const VENDORED_NAME = "pipefail-vendored";
 const PROJECT_CLI = "$CLAUDE_PROJECT_DIR/.claude/pipefail/dist/cli.js";
+const LOCK_NAME = "pipefail.lock";
+// Every link met on the way counts, directory links included. 32 is the smallest OS limit (macOS).
+const MAX_SETTINGS_LINKS = 32;
+
+const backupPath = (path: string): string => `${path}.pipefail-backup`;
+const pendingPath = (path: string): string => `${backupPath(path)}.pending`;
 
 type Json = Record<string, unknown>;
 const isObject = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -89,30 +95,58 @@ function readSettings(path: string, file: string | undefined): SettingsSnapshot 
   return { settings, file, original, mode };
 }
 
-/**
- * A project's `.claude` directory and settings file come with the repository, so they can be links
- * that somebody else made. Such a link must not lead out of the project.
- */
-function checkContained(scope: Scope, path: string, ctx: HookContext): string | undefined {
-  const root = scope === "global" ? undefined : realpathSync(ctx.cwd);
-  for (const entry of [dirname(path), path]) {
-    const info = lstatIfPresent(entry);
-    if (!info) return undefined;
-    let target: string;
-    try {
-      target = realpathSync(entry);
-    } catch (error) {
-      if (!info.isSymbolicLink()) throw error;
-      const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
-      const reason = missing ? "whose target does not exist" : "whose target could not be resolved";
-      throw new Refusal(`${entry} is a link ${reason}. Nothing was changed.`);
-    }
-    if (root !== undefined && !isWithin(root, target)) {
-      throw new Refusal(`${entry} is a link that leads out of this project. Nothing was changed.`);
-    }
-    if (entry === path) return target;
+function brokenLink(path: string, missing: boolean): Refusal {
+  const reason = missing ? "whose target does not exist" : "whose target could not be resolved";
+  return new Refusal(`${path} is a link ${reason}. Nothing was changed.`);
+}
+
+/** A project's .claude directory and settings target must stay inside the project. */
+function checkContained(path: string, target: string, root: string | undefined): void {
+  if (root !== undefined && !isWithin(root, target)) {
+    throw new Refusal(`${path} is a link that leads out of this project. Nothing was changed.`);
   }
-  return undefined;
+}
+
+function withSettingsLock(path: string, root: string | undefined, change: (directory: string) => string): string {
+  const dir = dirname(path);
+  const info = lstatIfPresent(dir);
+  if (info) {
+    try {
+      checkContained(dir, realpathSync(dir), root);
+    } catch (error) {
+      if (!info.isSymbolicLink() || error instanceof Refusal) throw error;
+      throw brokenLink(dir, (error as NodeJS.ErrnoException).code === "ENOENT");
+    }
+  }
+  mkdirSync(dir, { recursive: true });
+  const directory = realpathSync(dir);
+  checkContained(dir, directory, root);
+  const lock = join(directory, LOCK_NAME);
+  let fd: number;
+  try {
+    fd = openSync(lock, "wx", 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    throw new Refusal(`${lock} already exists. If no other hook install or uninstall is running, remove this file and try again.`);
+  }
+  try {
+    closeSync(fd);
+    return change(directory);
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+function publishPending(path: string): void {
+  const pending = pendingPath(path);
+  const info = lstatIfPresent(pending);
+  if (!info) return;
+  try {
+    if (!info.isFile()) throw new Error("the pending backup is not a regular file");
+    renameSync(pending, backupPath(path));
+  } catch (error) {
+    throw new Refusal(`Could not publish the pending backup at ${pending}: ${errorMessage(error)}`);
+  }
 }
 
 /** Return a complete temporary file next to its destination. Only clean up after a successful open. */
@@ -140,17 +174,18 @@ function writeSettings(
   path: string,
   current: SettingsSnapshot,
   checkTarget: () => string | undefined,
+  directory: string,
   install?: () => void,
 ): string | undefined {
   const { settings, file: initialTarget, original, mode } = current;
   const text = `${JSON.stringify(settings, null, 2)}\n`;
   const changed = () => new Refusal(`${path} changed while pipefail was running. Run the command again.`);
-  const checkUnchanged = (directory?: string): void => {
+  const checkUnchanged = (): void => {
     const target = checkTarget();
-    if (target !== initialTarget || (directory !== undefined && realpathSync(dirname(path)) !== directory)) throw changed();
+    if (target !== initialTarget || realpathSync(dirname(path)) !== directory) throw changed();
     if (target !== undefined) {
       try {
-        if (!original?.equals(readFileSync(target))) throw changed();
+        if (!original?.equals(readFileSync(target)) || (statSync(target).mode & 0o7777) !== mode) throw changed();
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") throw changed();
         throw error;
@@ -160,36 +195,42 @@ function writeSettings(
   if (original?.equals(Buffer.from(text))) {
     checkUnchanged();
     install?.();
+    if (install) checkUnchanged();
     return undefined;
   }
 
-  mkdirSync(dirname(path), { recursive: true });
-  const directory = realpathSync(dirname(path));
-  const file = initialTarget ?? join(directory, basename(path)); // a symbolic link stays one
-  const copy = `${join(directory, basename(path))}.pipefail-backup`;
-  if (install && file === copy) {
-    throw new Refusal(`${path} resolves to its own backup path. Nothing was changed.`);
-  }
+  const destination = join(directory, basename(path));
+  const file = initialTarget ?? destination; // a symbolic link stays one
+  const copy = backupPath(destination);
   const temporary = stageFile(file, text, mode);
   let backup: string | undefined;
-  let settingsWritten = false;
   try {
     if (install) {
       if (original) backup = stageFile(copy, original, mode);
-      checkUnchanged(directory);
+      checkUnchanged();
       install();
     }
-    checkUnchanged(directory);
+    checkUnchanged();
     renameSync(temporary, file);
-    settingsWritten = true;
-    if (backup === undefined) return undefined;
-    renameSync(backup, copy);
-    return `${path}.pipefail-backup`;
   } catch (error) {
-    if (!settingsWritten) rmSync(temporary, { force: true });
+    rmSync(temporary, { force: true });
     if (backup) rmSync(backup, { force: true });
     throw error;
   }
+  if (backup === undefined) return undefined;
+  try {
+    renameSync(backup, copy);
+  } catch (error) {
+    const pending = pendingPath(destination);
+    try {
+      renameSync(backup, pending);
+      backup = pending;
+    } catch {
+      // The staged file already contains the previous settings. Keep it where it is.
+    }
+    throw new Refusal(`Settings were updated, but the backup could not be published: ${errorMessage(error)}. Settings before this change are saved at ${backup}`);
+  }
+  return backupPath(path);
 }
 
 const slashes = (path: string): string => path.replace(/\\/g, "/");
@@ -255,26 +296,70 @@ function otherSettings(scope: Scope, ctx: HookContext): string | undefined {
   return scope === "global" ? undefined : hookPaths(scope === "project" ? "local" : "project", ctx).settings;
 }
 
-/** Neither settings file may live in the directory that install or uninstall can remove. */
-function checkSettingsOutsideVendor(dir: string, path: string, target: string | undefined, other: string | undefined): void {
-  if (!lstatIfPresent(dir)) return;
-  const vendorRoot = realpathSync(dir);
-  const check = (settings: string, file: string | undefined): void => {
-    if (file !== undefined && isWithin(vendorRoot, file)) {
-      throw new Refusal(`${settings} resolves inside ${dir}. Nothing was changed.`);
+function fileIdentity(path: string): { dev: bigint; ino: bigint } | undefined {
+  return statSync(path, { bigint: true, throwIfNoEntry: false });
+}
+
+type FileIdentity = NonNullable<ReturnType<typeof fileIdentity>>;
+
+function sameFile(a: FileIdentity | undefined, b: FileIdentity | undefined): boolean {
+  return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Check every link in both chains before touching any file that pipefail can replace or remove. */
+function settingsTargets(path: string, other: string | undefined, vendored: string, root: string | undefined): {
+  target: string | undefined;
+  otherTarget: string | undefined;
+} {
+  const directory = realpathSync.native(dirname(path));
+  const directoryIdentity = fileIdentity(directory);
+  const vendorIdentity = fileIdentity(vendored);
+  const files = other === undefined ? [path] : [path, other];
+  const reserved = new Set([LOCK_NAME, ...files.flatMap((file) => [backupPath(basename(file)), pendingPath(basename(file))])]);
+  const separator = sep === "\\" ? /[\\/]/ : "/";
+  const resolveLinks = (settings: string, allowBroken: boolean): string | undefined => {
+    let parent = directory;
+    const parts = [basename(settings)];
+    let links = 0;
+    while (parts.length > 0) {
+      const part = parts.pop()!;
+      if (part === "" || part === ".") continue;
+      if (part === "..") {
+        parent = dirname(parent);
+        continue;
+      }
+      const name = part.toLowerCase();
+      if (reserved.has(name) && sameFile(fileIdentity(parent), directoryIdentity)) {
+        const conflict = name === basename(backupPath(settings)) ? "its own backup path" : "a pipefail backup, pending backup, or lock path";
+        throw new Refusal(`${settings} resolves to ${conflict}. Nothing was changed.`);
+      }
+      const entry = join(parent, part);
+      const info = lstatSync(entry, { bigint: true, throwIfNoEntry: false });
+      if (!info) {
+        if (links > 0 && !allowBroken) throw brokenLink(settings, true);
+        return undefined;
+      }
+      if (sameFile(info, vendorIdentity)) {
+        throw new Refusal(`${settings} resolves inside ${vendored}. Nothing was changed.`);
+      }
+      if (info.isSymbolicLink()) {
+        if (++links > MAX_SETTINGS_LINKS) throw brokenLink(settings, false);
+        const target = readlinkSync(entry);
+        const absoluteRoot = parse(target).root;
+        if (absoluteRoot) parent = absoluteRoot;
+        // Resolve one component at a time so directory links are followed before any .. in the target.
+        parts.push(...target.slice(absoluteRoot.length).split(separator).reverse());
+      } else {
+        if (parts.length > 0 && !info.isDirectory()) throw brokenLink(settings, false);
+        parent = entry;
+      }
     }
+    return parent;
   };
-  check(path, target);
-  if (other !== undefined) {
-    let file: string;
-    try {
-      file = realpathSync(other);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-    check(other, file);
-  }
+
+  const target = resolveLinks(path, false);
+  if (target !== undefined) checkContained(path, target, root);
+  return { target, otherTarget: other === undefined ? undefined : resolveLinks(other, true) };
 }
 
 function vendor(ctx: HookContext, dir: string, checkSettings: () => void): void {
@@ -288,34 +373,68 @@ function vendor(ctx: HookContext, dir: string, checkSettings: () => void): void 
     chmodSync(staging, 0o777 & ~process.umask());
     checkVendored(dir);
     checkSettings();
-    rmSync(dir, { recursive: true, force: true });
-    renameSync(staging, dir);
+    const previous = lstatIfPresent(dir) ? `${dir}.old-${randomUUID()}` : undefined;
+    if (previous) renameSync(dir, previous);
+    try {
+      renameSync(staging, dir);
+    } catch (error) {
+      if (previous) {
+        try {
+          renameSync(previous, dir);
+        } catch (restoreError) {
+          throw new Refusal(`Could not publish ${dir}: ${errorMessage(error)}. The previous copy is at ${previous}: ${errorMessage(restoreError)}`);
+        }
+      }
+      throw error;
+    }
+    if (previous) rmSync(previous, { recursive: true });
   } catch (error) {
     rmSync(staging, { recursive: true, force: true });
     throw error;
   }
 }
 
+const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
 function guarded(fn: () => string): Outcome {
   try {
     return { code: 0, message: fn() };
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = errorMessage(error);
     return { code: 1, message: error instanceof Refusal ? reason : `Could not finish: ${reason}` };
   }
 }
 
 const scopeFlag = (scope: Scope): string => (scope === "global" ? "" : ` --${scope}`);
 
-export function installHook(scope: Scope, mode: Mode, ctx: HookContext): Outcome {
+interface HookEdit {
+  path: string;
+  vendored: string;
+  other: string | undefined;
+  otherTarget: string | undefined;
+  directory: string;
+  current: SettingsSnapshot;
+  checkTarget: () => string | undefined;
+}
+
+function editHook(scope: Scope, ctx: HookContext, change: (edit: HookEdit) => string): Outcome {
   const { settings: path, vendored } = hookPaths(scope, ctx);
   return guarded(() => {
-    const checkTarget = () => checkContained(scope, path, ctx);
-    const target = checkTarget();
-    const other = otherSettings(scope, ctx);
-    checkVendored(vendored);
-    checkSettingsOutsideVendor(vendored, path, target, other);
-    const current = readSettings(path, target);
+    const root = scope === "global" ? undefined : realpathSync(ctx.cwd);
+    return withSettingsLock(path, root, (directory) => {
+      const other = otherSettings(scope, ctx);
+      const { target, otherTarget } = settingsTargets(path, other, vendored, root);
+      const checkTarget = () => settingsTargets(path, other, vendored, root).target;
+      publishPending(join(directory, basename(path)));
+      checkVendored(vendored);
+      const current = readSettings(path, target);
+      return change({ path, vendored, other, otherTarget, directory, current, checkTarget });
+    });
+  });
+}
+
+export function installHook(scope: Scope, mode: Mode, ctx: HookContext): Outcome {
+  return editHook(scope, ctx, ({ path, vendored, directory, current, checkTarget }) => {
     const { settings } = current;
     if (!existsSync(join(ctx.distDir, "cli.js"))) throw new Refusal(`${ctx.distDir} has no cli.js. Run the build first.`);
     const event = EVENTS[mode];
@@ -324,8 +443,8 @@ export function installHook(scope: Scope, mode: Mode, ctx: HookContext): Outcome
     const hooks = settings.hooks as Json;
     const entries = (hooks[event] ??= []) as unknown[];
     entries.splice(index === -1 ? entries.length : index, 0, hookEntry(scope, mode, vendored));
-    const backup = writeSettings(path, current, checkTarget, () => {
-      vendor(ctx, vendored, () => checkSettingsOutsideVendor(vendored, path, checkTarget(), other));
+    const backup = writeSettings(path, current, checkTarget, directory, () => {
+      vendor(ctx, vendored, checkTarget);
     });
 
     const effect =
@@ -351,23 +470,16 @@ export function printHook(scope: Scope, mode: Mode, ctx: HookContext): Outcome {
 }
 
 export function uninstallHook(scope: Scope, ctx: HookContext): Outcome {
-  const { settings: path, vendored } = hookPaths(scope, ctx);
-  return guarded(() => {
-    const checkTarget = () => checkContained(scope, path, ctx);
-    const target = checkTarget();
-    const other = otherSettings(scope, ctx);
-    checkVendored(vendored);
-    checkSettingsOutsideVendor(vendored, path, target, other);
-    const current = readSettings(path, target);
+  return editHook(scope, ctx, ({ path, vendored, other, otherTarget, directory, current, checkTarget }) => {
     const lines: string[] = [];
     const { removed } = removeOurs(current.settings, (h) => isOurs(h, scope, vendored));
     if (removed > 0) {
-      writeSettings(path, current, checkTarget);
+      writeSettings(path, current, checkTarget, directory);
       lines.push(`Removed the pipefail hook from ${path}`);
     }
     // project and local settings share one copy: keep it while the other file still uses it
     if (existsSync(vendored)) {
-      if (other && existsSync(other) && readFileSync(other, "utf8").includes(PROJECT_CLI)) {
+      if (otherTarget && existsSync(otherTarget) && readFileSync(otherTarget, "utf8").includes(PROJECT_CLI)) {
         lines.push(`Kept ${vendored}: ${other} still uses it`);
       } else {
         rmSync(vendored, { recursive: true, force: true });

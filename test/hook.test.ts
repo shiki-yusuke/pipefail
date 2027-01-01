@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
-import { isOurs } from "../src/hook/install.js";
+import { installHook, isOurs } from "../src/hook/install.js";
 import { cli, tempDir, write } from "./helpers.js";
 
 vi.mock("node:fs", { spy: true });
@@ -14,6 +14,23 @@ const pre = async (command: unknown, tool = "Bash") =>
   cli(["hook", "pre-tool-use"], { input: JSON.stringify({ tool_name: tool, tool_input: { command } }) });
 
 describe("pre-tool-use", () => {
+  test.each([
+    'eval "set -o pipefail"; npm test | tail',
+    "command set -o pipefail; npm test | tail",
+    'if [ -n "$CI" ]; then set -o pipefail; else eval "set -o pipefail"; fi; npm test | tail',
+  ])("lets a check through when all option paths are enabled or opaque: %s", async (command) => {
+    expect(await pre(command)).toMatchObject({ code: 0, out: "" });
+  });
+
+  test.each([
+    'if [ -n "$CI" ]; then set -o pipefail; fi; npm test | tail',
+    'if [ -n "$CI" ]; then set +o pipefail; else eval "set -o pipefail"; fi; npm test | tail',
+  ])("denies a check when a path reaches it with pipefail off: %s", async (command) => {
+    const { code, out } = await pre(command);
+    expect(code).toBe(0);
+    expect(JSON.parse(out).hookSpecificOutput.permissionDecision).toBe("deny");
+  });
+
   test("denies with a rewrite, in the exact shape", async () => {
     const { code, out } = await pre("npx vitest run | tail -3");
     expect(code).toBe(0);
@@ -255,6 +272,106 @@ describe("install", () => {
     expect(readFileSync(`${path}.pipefail-backup`, "utf8")).toBe(edited);
   });
 
+  test("project and local operations share the lock while settings and backup are published", async () => {
+    const { cwd, home, distDir, hook } = setup();
+    const dir = join(cwd, ".claude");
+    const path = write(join(dir, "settings.json"), '{"model":"opus"}');
+    const lock = join(dir, "pipefail.lock");
+    const lockDirectory = fs.realpathSync(dir);
+    const { renameSync: renameActual } = await vi.importActual<typeof fs>("node:fs");
+    const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      renameActual(from, to);
+      if (to !== join(lockDirectory, "settings.json")) return;
+      expect(existsSync(lock)).toBe(true);
+      const other = installHook("local", "warn", { cwd, home, distDir, env: {}, version: "0.1.0" });
+      expect(other.code).toBe(1);
+      expect(other.message).toContain(lock);
+      expect(existsSync(lock)).toBe(true);
+    });
+    try {
+      expect((await hook("install", "--project")).code).toBe(0);
+    } finally {
+      rename.mockRestore();
+    }
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(join(dir, "settings.local.json"))).toBe(false);
+    expect(readFileSync(`${path}.pipefail-backup`, "utf8")).toBe('{"model":"opus"}');
+  });
+
+  test("a stale lock blocks install and uninstall and reports how to clear it", async () => {
+    const { cwd, hook } = setup();
+    const dir = join(cwd, ".claude");
+    const lock = write(join(dir, "pipefail.lock"), "keep");
+    for (const [action, flag] of [["install", "--local"], ["uninstall", "--project"]] as const) {
+      const { code, err } = await hook(action, flag);
+      expect(code).toBe(1);
+      expect(err).toContain(lock);
+      expect(err).toContain("If no other hook install or uninstall is running, remove this file");
+    }
+    expect(readdirSync(dir)).toEqual(["pipefail.lock"]);
+    expect(readFileSync(lock, "utf8")).toBe("keep");
+  });
+
+  test.each(["install", "uninstall"])("%s recovers the pending backup before changing settings", async (action) => {
+    const { home, hook } = setup();
+    const dir = join(home, ".claude");
+    const original = '{"model":"opus"}';
+    const path = write(join(dir, "settings.json"), original);
+    const backup = `${path}.pipefail-backup`;
+    const pending = `${backup}.pending`;
+    mkdirSync(backup);
+    const failed = await hook("install");
+    expect(failed.code).toBe(1);
+    expect(failed.err).toContain(pending);
+    expect(readFileSync(pending, "utf8")).toBe(original);
+    const installed = readFileSync(path, "utf8");
+    expect(read(path).hooks.PreToolUse).toHaveLength(1);
+
+    const entries = ["pipefail", "settings.json", "settings.json.pipefail-backup", "settings.json.pipefail-backup.pending"];
+    expect(readdirSync(dir).sort()).toEqual(entries);
+    const blocked = await hook(action);
+    expect(blocked.code).toBe(1);
+    expect(blocked.err).toContain(pending);
+    expect(readFileSync(path, "utf8")).toBe(installed);
+    expect(readFileSync(pending, "utf8")).toBe(original);
+    expect(readdirSync(dir).sort()).toEqual(entries);
+
+    fs.rmdirSync(backup);
+    expect((await hook(action)).code).toBe(0);
+    expect(existsSync(pending)).toBe(false);
+    expect(readFileSync(backup, "utf8")).toBe(original);
+    expect(read(path).hooks?.PreToolUse?.length ?? 0).toBe(action === "install" ? 1 : 0);
+    expect(existsSync(join(dir, "pipefail.lock"))).toBe(false);
+  });
+
+  test("reports the staged copy when neither backup name can be published", async () => {
+    const { home, hook } = setup();
+    const dir = join(home, ".claude");
+    const original = '{"model":"opus"}';
+    const path = write(join(dir, "settings.json"), original);
+    const backup = `${path}.pipefail-backup`;
+    mkdirSync(backup);
+    const pending = `${backup}.pending`;
+    const { renameSync: renameActual } = await vi.importActual<typeof fs>("node:fs");
+    const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(to).endsWith(".pipefail-backup.pending")) throw new Error("Pending rename failed");
+      renameActual(from, to);
+    });
+    try {
+      const { code, err } = await hook("install");
+      expect(code).toBe(1);
+      const temporary = readdirSync(dir).filter((entry) => /^\.pipefail-.*\.tmp$/.test(entry));
+      expect(temporary).toHaveLength(1);
+      const recovery = join(fs.realpathSync(dir), temporary[0]!);
+      expect(err).toContain(recovery);
+      expect(readFileSync(recovery, "utf8")).toBe(original);
+      expect(existsSync(pending)).toBe(false);
+      expect(existsSync(join(dir, "pipefail.lock"))).toBe(false);
+    } finally {
+      rename.mockRestore();
+    }
+  });
+
   test("a failed backup write leaves the old backup and settings intact", async () => {
     const { home, hook } = setup();
     const path = write(join(home, ".claude/settings.json"), '{"model":"opus"}');
@@ -314,6 +431,61 @@ describe("install", () => {
     expect((await hook("install", "--project")).code).toBe(0);
     expect(readFileSync(path, "utf8")).toBe("keep");
     expect(readdirSync(join(cwd, ".claude")).sort()).toEqual(["pipefail", "pipefail.new", "settings.json"]);
+  });
+
+  test("a failed vendor publication restores the installed copy", async () => {
+    const { cwd, distDir, hook } = setup();
+    const dir = join(cwd, ".claude");
+    const path = write(join(dir, "settings.json"), '{"model":"opus"}');
+    expect((await hook("install", "--project")).code).toBe(0);
+    const settings = readFileSync(path, "utf8");
+    const backup = readFileSync(`${path}.pipefail-backup`, "utf8");
+    write(join(distDir, "cli.js"), "// replacement\n");
+    const { renameSync: renameActual } = await vi.importActual<typeof fs>("node:fs");
+    const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(from).includes("pipefail.new-") && to === join(dir, "pipefail")) {
+        expect(existsSync(join(dir, "pipefail"))).toBe(false);
+        expect(readdirSync(dir).filter((entry) => entry.startsWith("pipefail.old-"))).toHaveLength(1);
+        throw new Error("Vendor publication failed");
+      }
+      renameActual(from, to);
+    });
+    try {
+      const { code, err } = await hook("install", "--project", "--mode", "warn");
+      expect(code).toBe(1);
+      expect(err).toContain("Vendor publication failed");
+      expect(readFileSync(path, "utf8")).toBe(settings);
+      expect(readFileSync(`${path}.pipefail-backup`, "utf8")).toBe(backup);
+      expect(readFileSync(join(dir, "pipefail/dist/cli.js"), "utf8")).toBe("// cli\n");
+      expect(readdirSync(dir).sort()).toEqual(["pipefail", "settings.json", "settings.json.pipefail-backup"]);
+    } finally {
+      rename.mockRestore();
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("install detects a mode change during vendor publication", async () => {
+    const { home, hook } = setup();
+    const dir = join(home, ".claude");
+    const original = '{"model":"opus"}';
+    const path = write(join(dir, "settings.json"), original);
+    const backup = write(`${path}.pipefail-backup`, "previous");
+    chmodSync(path, 0o644);
+    const { renameSync: renameActual } = await vi.importActual<typeof fs>("node:fs");
+    const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      renameActual(from, to);
+      if (to === join(dir, "pipefail")) chmodSync(path, 0o600);
+    });
+    try {
+      const { code, err } = await hook("install");
+      expect(code).toBe(1);
+      expect(err).toContain("changed while pipefail was running");
+      expect(readFileSync(path, "utf8")).toBe(original);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(readFileSync(backup, "utf8")).toBe("previous");
+      expect(readdirSync(dir).sort()).toEqual(["pipefail", "settings.json", "settings.json.pipefail-backup"]);
+    } finally {
+      rename.mockRestore();
+    }
   });
 
   test.each(["install", "uninstall"])("%s refuses a settings edit during the write", async (action) => {
@@ -508,6 +680,113 @@ describe("install", () => {
       expect(readFileSync(join(vendored, "dist", "cli.js"), "utf8")).toBe("// cli\n");
       expect(readFileSync(join(vendored, "dist", "shell", "split.js"), "utf8")).toBe("// split\n");
     }
+  });
+
+  test.skipIf(process.platform === "win32").each(["settings.json", "settings.local.json"])(
+    "refuses an intermediate link from %s through the vendor directory by identity",
+    async (name) => {
+      const { cwd, hook } = setup();
+      expect((await hook("install", "--project")).code).toBe(0);
+      const dir = join(cwd, ".claude");
+      const vendored = join(dir, "pipefail");
+      const original = readFileSync(join(dir, "settings.json"), "utf8");
+      const prefs = write(join(cwd, "prefs.json"), original);
+      const middle = join(vendored, "dist/prefs.json");
+      symlinkSync(prefs, middle);
+      // On a case-sensitive filesystem, use a directory alias to exercise the identity check.
+      const alias = join(dir, "PIPEFAIL");
+      if (!existsSync(alias)) symlinkSync("pipefail", alias, "dir");
+      const settings = join(dir, name);
+      if (existsSync(settings)) unlinkSync(settings);
+      symlinkSync(join("PIPEFAIL", "dist", "prefs.json"), settings);
+      const entries = readdirSync(dir).sort();
+      for (const action of ["install", "uninstall"]) {
+        const { code, err } = await hook(action, "--project");
+        expect(code).toBe(1);
+        expect(err).toContain(`${settings} resolves inside ${vendored}`);
+        expect(readlinkSync(middle)).toBe(prefs);
+        expect(readFileSync(settings, "utf8")).toBe(original);
+        expect(readdirSync(dir).sort()).toEqual(entries);
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")("refuses a directory link chain that passes through the vendor directory", async () => {
+    const { cwd, hook } = setup();
+    expect((await hook("install", "--project")).code).toBe(0);
+    const dir = join(cwd, ".claude");
+    const vendored = join(dir, "pipefail");
+    const settings = join(dir, "settings.json");
+    const installed = readFileSync(settings, "utf8");
+    const config = join(cwd, "config");
+    write(join(config, "prefs.json"), installed);
+    symlinkSync(config, join(vendored, "config"), "dir");
+    symlinkSync(join(vendored, "config"), join(cwd, "alias"), "dir");
+    unlinkSync(settings);
+    symlinkSync(join(cwd, "alias", "prefs.json"), settings);
+    for (const action of ["install", "uninstall"]) {
+      const { code, err } = await hook(action, "--project");
+      expect(code).toBe(1);
+      expect(err).toContain(`${settings} resolves inside ${vendored}`);
+      expect(readFileSync(settings, "utf8")).toBe(installed);
+      expect(existsSync(join(dir, "pipefail.lock"))).toBe(false);
+    }
+  });
+
+  test.skipIf(process.platform === "win32").each([
+    ["settings.json", "settings.json.pipefail-backup"],
+    ["settings.local.json", "SETTINGS.JSON.PIPEFAIL-BACKUP"],
+    ["settings.local.json", "settings.local.json.pipefail-backup.pending"],
+    ["settings.local.json", "PIPEFAIL.LOCK"],
+  ])("refuses links from %s through the reserved name %s", async (name, reserved) => {
+    const { cwd, hook } = setup();
+    const dir = join(cwd, ".claude");
+    const prefs = write(join(cwd, "prefs.json"), '{"model":"opus"}');
+    const base = write(join(dir, "settings.json"), '{"model":"sonnet"}');
+    const path = join(dir, name);
+    const pending = write(`${base}.pipefail-backup.pending`, "pending contents");
+    const alias = join(cwd, "claude-alias");
+    symlinkSync(dir, alias, "dir");
+    const middle = join(cwd, "middle.json");
+    symlinkSync(join(alias, reserved), middle);
+    if (reserved !== "PIPEFAIL.LOCK") symlinkSync(prefs, join(dir, reserved));
+    if (existsSync(path)) unlinkSync(path);
+    symlinkSync(middle, path);
+    const before = readdirSync(dir).sort();
+    for (const action of ["install", "uninstall"]) {
+      const { code, err } = await hook(action, "--project");
+      expect(code).toBe(1);
+      expect(err).toContain(`${path} resolves to`);
+      expect(err).toContain(reserved.endsWith(".pipefail-backup") ? "its own backup path" : "a pipefail backup, pending backup, or lock path");
+      expect(readFileSync(pending, "utf8")).toBe("pending contents");
+      expect(readFileSync(prefs, "utf8")).toBe('{"model":"opus"}');
+      expect(readdirSync(dir).sort()).toEqual(before);
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("refuses settings chains longer than 32 links", async () => {
+    const { home, hook } = setup();
+    const dir = join(home, ".claude");
+    const original = '{"model":"opus"}';
+    const file = write(join(dir, "original.json"), original);
+    let next = file;
+    for (let i = 0; i < 32; i++) {
+      const link = join(dir, `link-${i}.json`);
+      symlinkSync(next, link);
+      next = link;
+    }
+    const settings = join(dir, "settings.json");
+    symlinkSync(next, settings);
+    const { code, err } = await hook("install");
+    expect(code).toBe(1);
+    expect(err).toContain("is a link whose target could not be resolved");
+    expect(existsSync(join(dir, "pipefail"))).toBe(false);
+    expect(existsSync(join(dir, "pipefail.lock"))).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe(original);
+    unlinkSync(settings);
+    symlinkSync(join(dir, "link-1.json"), settings); // a short chain, so directory links in the temp path cannot reach the limit
+    expect((await hook("install")).code).toBe(0);
+    expect(read(file).hooks.PreToolUse).toHaveLength(1);
   });
 
   test.skipIf(process.platform === "win32")("refuses a project whose .claude is a link out of the project", async () => {

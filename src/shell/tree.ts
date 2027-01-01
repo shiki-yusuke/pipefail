@@ -28,6 +28,7 @@ export interface Group {
   branches?: Branch[];
   condition?: List;
   until?: true;
+  emptyFor?: true;
   definition?: { name: string; body: Command };
   /** The leaves inside: `first <= order < last`. Includes the condition of an `if` or `while`. */
   first: number;
@@ -275,6 +276,7 @@ export function parseTree(segments: Segment[]): Tree {
         closeGroup("done");
         break;
       case "for":
+        if (/^for\s+[A-Za-z_]\w*\s+in$/.test(tok.text)) group.emptyFor = true;
         while (pos < tokens.length && !isWord(tokens[pos]!, "do")) pos++;
         body((t) => isClose(t, "done"));
         closeGroup("done");
